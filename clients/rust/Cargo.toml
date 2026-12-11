@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = ["hive-core", "hive-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
+# native-tls (schannel on Windows) on purpose: the windows-gnu toolchain here has
+# no C compiler, so `ring`/`aws-lc-rs` cannot build. Pure-Rust crates only, except
+# TLS where the OS backend is the only option.
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+# P-256, not Ed25519: Hive wraps keys with ECDH P-256 and signs with ECDSA
+# over the same curve, so the whole app lives on NIST P-256.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "arithmetic"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+# deflate-raw for long rows: same format as the browser's CompressionStream.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rand = "0.8"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

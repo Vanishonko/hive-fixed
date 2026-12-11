@@ -1,0 +1,118 @@
+use crate::{config::SupabaseConfig, model::Row, Error, Result};
+
+/// PostgREST access to the one table that matters.
+///
+/// PostgREST takes filters as query parameters, so `room=eq.<hash>` is a URL,
+/// not a body. Everything is read-only here except [`Rest::insert`], which lands
+/// with the crypto module because a row cannot be built without sealing a
+/// payload first.
+pub struct Rest {
+    cfg: SupabaseConfig,
+    http: reqwest::Client,
+}
+
+/// The columns a client needs. Never `select=*`: the schema may grow, and a
+/// client should not silently start depending on a column it never read.
+const COLUMNS: &str = "id,server,room,iv,ct,created_at";
+
+impl Rest {
+    pub fn new(cfg: SupabaseConfig) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("hive-rust/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self { cfg, http })
+    }
+
+    pub fn config(&self) -> &SupabaseConfig {
+        &self.cfg
+    }
+
+    async fn get_rows(&self, query: &[(&str, String)]) -> Result<Vec<Row>> {
+        let url = format!("{}/rest/v1/messages", self.cfg.url);
+        let resp = self
+            .http
+            .get(url)
+            .query(query)
+            .header("apikey", &self.cfg.anon_key)
+            .header("Authorization", format!("Bearer {}", self.cfg.anon_key))
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(Error::Backend {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        Ok(resp.json().await?)
+    }
+
+    /// Newest rows in one room, newest first.
+    ///
+    /// `order` follows the index (`room, created_at desc`), and `id` breaks the
+    /// tie so pagination is stable.
+    pub async fn recent(&self, room: &str, limit: u32) -> Result<Vec<Row>> {
+        self.get_rows(&[
+            ("select", COLUMNS.to_string()),
+            ("room", format!("eq.{room}")),
+            ("order", "created_at.desc,id.desc".to_string()),
+            ("limit", limit.to_string()),
+        ])
+        .await
+    }
+
+    /// Oldest rows in one room, for replaying a settings log from the start.
+    pub async fn oldest(&self, room: &str, limit: u32) -> Result<Vec<Row>> {
+        self.get_rows(&[
+            ("select", COLUMNS.to_string()),
+            ("room", format!("eq.{room}")),
+            ("order", "created_at.asc,id.asc".to_string()),
+            ("limit", limit.to_string()),
+        ])
+        .await
+    }
+
+    /// Rows in a room older than `before_id`, newest first. This is the
+    /// "load older" cursor: page backwards by row id, not by timestamp.
+    pub async fn before(&self, room: &str, before_id: i64, limit: u32) -> Result<Vec<Row>> {
+        self.get_rows(&[
+            ("select", COLUMNS.to_string()),
+            ("room", format!("eq.{room}")),
+            ("id", format!("lt.{before_id}")),
+            ("order", "created_at.desc,id.desc".to_string()),
+            ("limit", limit.to_string()),
+        ])
+        .await
+    }
+
+    /// Every server's rows above an id, for catching up after being offline.
+    pub async fn server_since(&self, server: &str, after_id: i64, limit: u32) -> Result<Vec<Row>> {
+        self.get_rows(&[
+            ("select", COLUMNS.to_string()),
+            ("server", format!("eq.{server}")),
+            ("id", format!("gt.{after_id}")),
+            ("order", "id.asc".to_string()),
+            ("limit", limit.to_string()),
+        ])
+        .await
+    }
+
+    /// Cheapest possible liveness probe: one row from anywhere.
+    ///
+    /// Useful as a first smoke test because it exercises DNS, TLS, the anon key
+    /// and the RLS policy without needing a server secret.
+    pub async fn probe(&self) -> Result<Option<Row>> {
+        let rows = self
+            .get_rows(&[
+                ("select", COLUMNS.to_string()),
+                ("order", "id.desc".to_string()),
+                ("limit", "1".to_string()),
+            ])
+            .await?;
+        Ok(rows.into_iter().next())
+    }
+}
