@@ -16,6 +16,7 @@
 //! left out rather than stubbed with a plausible-looking wrong value.
 
 pub mod account;
+pub mod account_store;
 pub mod canon;
 pub mod config;
 pub mod crypto;

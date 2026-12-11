@@ -361,6 +361,99 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
+        "signup" => {
+            let rest = api()?;
+            let username = args.get(1).cloned().unwrap_or_else(|| {
+                eprintln!("signup needs a username and a password");
+                usage()
+            });
+            let password = args.get(2).cloned().unwrap_or_else(|| {
+                eprintln!("signup needs a password");
+                usage()
+            });
+
+            let pw = hive_core::account::derive(&username, &password)?;
+            let code = hive_core::account::new_recovery_code();
+            let rc = hive_core::account::derive_recovery(&pw.username, &code)?;
+
+            let vault_key = hive_core::account::new_vault_key();
+            let record = hive_core::account::wrap_vault(&vault_key, &pw.vault_key, &rc.vault_key)?;
+
+            let session = hive_core::account::signup_v2(&rest, &pw, &rc, &record).await?;
+            let identity = device_identity();
+
+            hive_core::account_store::save_identity(&rest, &session.token, &vault_key, &identity)
+                .await?;
+            let _ = identity_store::save_session(&session.token);
+
+            println!("account    {}", session.username);
+            println!("uid        {}", identity.uid());
+            println!();
+            println!("RECOVERY CODE  {code}");
+            println!();
+            println!("Write that down. It is the only way back into this account if the");
+            println!("password is lost, and it is shown once.");
+        }
+
+        "login" => {
+            let rest = api()?;
+            let username = args.get(1).cloned().unwrap_or_else(|| {
+                eprintln!("login needs a username and a password");
+                usage()
+            });
+            let password = args.get(2).cloned().unwrap_or_else(|| {
+                eprintln!("login needs a password");
+                usage()
+            });
+
+            let creds = hive_core::account::derive(&username, &password)?;
+
+            let version = hive_core::account::kdf_version(&rest, &creds.username).await?;
+            if version != 2 {
+                anyhow::bail!(
+                    "this account uses the old kdf (version {version}); signing in with a raw \
+                     password is not implemented yet"
+                );
+            }
+
+            let session = hive_core::account::login(&rest, &creds).await?;
+
+            // The vault record is fetched, not derived: it is what stores the vault
+            // key wrapped under this password.
+            let Some(record_value) =
+                hive_core::account_store::get_data(&rest, &session.token, "vault").await?
+            else {
+                anyhow::bail!("this account has no vault record stored");
+            };
+            let record: hive_core::account::VaultRecord =
+                serde_json::from_value(record_value)
+                    .map_err(|e| anyhow::anyhow!("stored vault record is malformed: {e}"))?;
+
+            let vault_key = hive_core::account::unwrap_vault(
+                &record,
+                &creds.vault_key,
+                hive_core::account::VaultHalf::Password,
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!("the password does not open this account's vault record")
+            })?;
+
+            match hive_core::account_store::load_identity(&rest, &session.token, &vault_key).await? {
+                Some(identity) => {
+                    identity_store::save(&identity_store::default_path(), &identity)?;
+                    println!("account    {}", session.username);
+                    println!("identity   restored (uid {})", identity.uid());
+                }
+                None => {
+                    println!("account    {}", session.username);
+                    println!("identity   this account has no stored identity yet");
+                }
+            }
+
+            let _ = identity_store::save_session(&session.token);
+            println!("session    saved");
+        }
+
         "channels" => {
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "channels");

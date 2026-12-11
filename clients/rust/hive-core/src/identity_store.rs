@@ -89,6 +89,36 @@ fn warn_on_save_failure(result: std::io::Result<()>, path: &Path) {
     }
 }
 
+/// Where the account session token lives: beside the identity.
+///
+/// The token is a bearer credential for the account, so it belongs in the same
+/// private directory as the key file and nowhere else.
+pub fn session_path() -> PathBuf {
+    default_path().with_file_name("session")
+}
+
+pub fn save_session(token: &str) -> std::io::Result<()> {
+    let path = session_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, format!("{}\n", token.trim()))
+}
+
+pub fn load_session() -> Option<String> {
+    let text = std::fs::read_to_string(session_path()).ok()?;
+    let token = text.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+pub fn clear_session() {
+    let _ = std::fs::remove_file(session_path());
+}
+
 /// Write an identity to `path`, creating parent directories.
 ///
 /// Returns the error instead of swallowing it: a device identity that silently fails
