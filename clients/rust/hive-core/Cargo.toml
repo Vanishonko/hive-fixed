@@ -17,7 +17,6 @@ sha2 = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 p256 = { workspace = true }
-pbkdf2 = { workspace = true }
 flate2 = { workspace = true }
 rand = { workspace = true }
 

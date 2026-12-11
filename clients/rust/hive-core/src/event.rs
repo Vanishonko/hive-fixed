@@ -48,6 +48,26 @@ pub fn new_message(
     let mut obj = Map::new();
     obj.insert("k".into(), json!("msg"));
     obj.insert("t".into(), json!(text));
+    new_event(server, identity, room, obj, ts_ms, true)
+}
+
+/// Sign and seal any event object.
+///
+/// Every row in Hive is the same shape: a signed payload inside the AES-GCM
+/// envelope. Messages and settings-log entries differ only in which key they are
+/// sealed with and whether compression is allowed, so they share this path.
+///
+/// `allow_zip` should be false for settings rows: upstream never compresses them
+/// (`rowFor` excludes the meta room), and an old client that cannot inflate would
+/// silently skip the channel list.
+pub fn new_event(
+    server: &ServerSecret,
+    identity: &Identity,
+    room: &str,
+    mut obj: Map<String, Value>,
+    ts_ms: i64,
+    allow_zip: bool,
+) -> Result<SealedEvent> {
     obj.insert("s".into(), json!(identity.uid()));
     obj.insert("v".into(), json!(2));
     obj.insert("nc".into(), json!(b64u(&random_bytes(12)?)));
@@ -60,15 +80,27 @@ pub fn new_message(
     obj.insert("sig".into(), json!(sig));
     let event = Value::Object(obj);
 
-    seal_event(server, room, &event)
+    seal_event(server, room, &event, allow_zip)
 }
 
 /// Seal an already-signed event, compressing only when it would not fit.
-fn seal_event(server: &ServerSecret, room: &str, event: &Value) -> Result<SealedEvent> {
+fn seal_event(
+    server: &ServerSecret,
+    room: &str,
+    event: &Value,
+    allow_zip: bool,
+) -> Result<SealedEvent> {
     let body = serde_json::to_vec(event)?;
 
     let plain = seal(&server.keys.key, room, &body, false)?;
-    if plain.ct.len() <= CT_MAX {
+    if plain.ct.len() <= CT_MAX || !allow_zip {
+        if plain.ct.len() > CT_MAX {
+            return Err(Error::Crypto(format!(
+                "event is {} characters sealed, over the {} limit",
+                plain.ct.len(),
+                CT_MAX
+            )));
+        }
         return Ok(SealedEvent {
             event: event.clone(),
             iv: plain.iv,

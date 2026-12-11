@@ -2,14 +2,12 @@
 //!
 //! This is the honest answer to "does it actually work yet?": it speaks the real
 //! protocol to the real backend, so the core is proven without a single pixel.
-//! Anything that works here works for the GUI, because the GUI will drive the
-//! same crate.
 //!
 //! Usage:
-//!   hive probe                     can we reach the backend and read a row?
-//!   hive create [text] [channel]   make a server, sign a message, post it
-//!   hive tail [secret] [limit]     read, decrypt and verify a room
-//!   hive recent <room> [limit]     raw rows in a room (no key needed)
+//!   hive probe                       can we reach the backend and read a row?
+//!   hive create [text] [channel]     make a server (settings log + a message)
+//!   hive tail [secret] [channel-id]  read, decrypt and verify a channel
+//!   hive channels [secret]           replay the settings log
 //!
 //! Config comes from HIVE_SUPABASE_URL and HIVE_SUPABASE_KEY.
 
@@ -19,6 +17,7 @@ use hive_core::{
     event::{new_message, open_row, verify_event},
     identity::Identity,
     rest::Rest,
+    settings::{self, Channel},
 };
 
 fn usage() -> ! {
@@ -26,15 +25,16 @@ fn usage() -> ! {
         "hive {}\n\
          \n\
          usage:\n  \
-         hive probe\n  \
-         hive create [text] [channel]   post to a brand new server, print its secret\n  \
-         hive tail [secret] [limit]     decrypt and verify a room (or use HIVE_SECRET)\n  \
-         hive recent <room> [limit]     raw rows, no decryption\n\
+         hive probe                        can we reach the backend?\n  \
+         hive create [text] [channel]      new server: settings log + first message\n  \
+         hive channels [secret]            replay the settings log (or HIVE_SECRET)\n  \
+         hive tail [secret] [channel-id]   decrypt and verify a channel\n  \
+         hive recent <room> [limit]        raw rows, no decryption\n\
          \n\
          env:\n  \
          HIVE_SUPABASE_URL   project url, https://<ref>.supabase.co\n  \
          HIVE_SUPABASE_KEY   the public anon/publishable key\n  \
-         HIVE_SECRET         server secret (the #fragment), for tail\n",
+         HIVE_SECRET         server secret (the #fragment), for tail/channels\n",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(2);
@@ -48,6 +48,16 @@ fn limit_arg(raw: Option<&String>, fallback: u32) -> u32 {
             std::process::exit(2)
         }),
     }
+}
+
+fn secret_arg(args: &[String], at: usize, what: &str) -> String {
+    args.get(at)
+        .cloned()
+        .or_else(|| std::env::var("HIVE_SECRET").ok())
+        .unwrap_or_else(|| {
+            eprintln!("{what} needs a server secret (the #fragment), or set HIVE_SECRET");
+            usage()
+        })
 }
 
 #[tokio::main]
@@ -82,23 +92,52 @@ async fn main() -> anyhow::Result<()> {
         }
 
         "create" => {
-            let text = args.get(1).cloned().unwrap_or_else(|| "hello from rust".into());
-            let channel = args.get(2).cloned().unwrap_or_else(|| "general".into());
+            let text = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "hello from rust".into());
+            let channel_name = args.get(2).cloned().unwrap_or_else(|| "general".into());
 
             let server = ServerSecret::generate()?;
             let identity = Identity::generate();
-            let room = server.room_for(&channel);
-            let now = chrono::Utc::now();
+            let channel = settings::make_channel(&server, &channel_name)?;
+            let now = chrono::Utc::now().timestamp_millis();
 
-            let sealed = new_message(&server, &identity, &room, &text, now.timestamp_millis())?;
+            // 1. The settings log: without these rows the server has no name and
+            //    no channels, and no other client can show it.
+            let name_event = settings::server_name_event(&server, &identity, "Rust test server", now)?;
+            rest.insert(
+                server.id(),
+                server.meta_room(),
+                &name_event.iv,
+                &name_event.ct,
+            )
+            .await?;
+
+            let channel_event = settings::channel_event(&server, &identity, &channel, now)?;
+            rest.insert(
+                server.id(),
+                server.meta_room(),
+                &channel_event.iv,
+                &channel_event.ct,
+            )
+            .await?;
+
+            // 2. The first message, in the channel's own room.
+            let sealed = new_message(&server, &identity, &channel.room, &text, now)?;
             let row = rest
-                .insert(server.id(), &room, &sealed.iv, &sealed.ct)
+                .insert(server.id(), &channel.room, &sealed.iv, &sealed.ct)
                 .await?;
 
             println!("server id  {}", server.id());
-            println!("channel    {channel}  (room {room})");
+            println!("channel    #{}  (id {}, room {})", channel.name, channel.id, channel.room);
             println!("you        {}", identity.uid());
-            println!("posted     row {} ({} B{})", row.id, row.ct.len(), if sealed.zipped { ", deflated" } else { "" });
+            println!(
+                "posted     row {} ({} B{})",
+                row.id,
+                row.ct.len(),
+                if sealed.zipped { ", deflated" } else { "" }
+            );
             println!();
             println!("secret     {}", server.fragment());
             println!("invite     #{}", server.fragment());
@@ -107,48 +146,80 @@ async fn main() -> anyhow::Result<()> {
             println!("Read it back with:  hive tail {}", server.fragment());
         }
 
-        "tail" => {
-            let fragment: String = args
-                .get(1)
-                .cloned()
-                .or_else(|| std::env::var("HIVE_SECRET").ok())
-                .unwrap_or_else(|| usage_hint("tail needs a server secret (or set HIVE_SECRET)"));
-
-            let channel = std::env::var("HIVE_CHANNEL").unwrap_or_else(|_| "general".into());
-            let limit = limit_arg(args.get(2), 20);
-
+        "channels" => {
+            let fragment = secret_arg(&args, 1, "channels");
             let server = ServerSecret::from_fragment(&fragment)?;
-            let room = server.room_for(&channel);
 
-            let rows = rest.recent(&room, limit).await?;
+            let meta_rows = rest.oldest(server.meta_room(), 500).await?;
+            let channels = settings::channels_from_log(&server, &meta_rows)?;
+
+            println!(
+                "{} settings row(s), {} channel(s):",
+                meta_rows.len(),
+                channels.len()
+            );
+            for c in &channels {
+                println!("  #{}  id={}  room={}", c.name, c.id, c.room);
+            }
+        }
+
+        "tail" => {
+            let fragment = secret_arg(&args, 1, "tail");
+            let server = ServerSecret::from_fragment(&fragment)?;
+            let limit = limit_arg(args.get(3), 20);
+
+            // Resolve the channel: an explicit id, or whatever the settings log
+            // says exists.
+            let channel: Channel = match args.get(2).filter(|s| !s.is_empty()) {
+                Some(id) => Channel {
+                    id: id.clone(),
+                    name: id.clone(),
+                    room: server.room_for(id),
+                },
+                None => {
+                    let meta_rows = rest.oldest(server.meta_room(), 500).await?;
+                    settings::channels_from_log(&server, &meta_rows)?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "the settings log declares no channels — is this a Hive server?"
+                            )
+                        })?
+                }
+            };
+
+            let rows = rest.recent(&channel.room, limit).await?;
             if rows.is_empty() {
-                println!("no rows in #{channel} yet");
+                println!("no rows in #{} yet", channel.name);
                 return Ok(());
             }
 
             println!(
                 "{} row(s) in #{} — oldest first, verified:",
                 rows.len(),
-                channel
+                channel.name
             );
 
             let mut bad = 0;
             for row in rows.iter().rev() {
                 let stamp = row.created_at.format("%Y-%m-%d %H:%M:%S");
-                match open_row(&server, &room, row) {
-                    Ok(event) => match verify_event(&event, server.id(), &room, row.created_at) {
-                        Ok(v) => {
-                            let text = event
-                                .get("t")
-                                .and_then(|t| t.as_str())
-                                .unwrap_or("<no text>");
-                            println!("  {stamp}  {:<8}  {text}", &v.uid[..v.uid.len().min(8)]);
+                match open_row(&server, &channel.room, row) {
+                    Ok(event) => {
+                        match verify_event(&event, server.id(), &channel.room, row.created_at) {
+                            Ok(v) => {
+                                let text = event
+                                    .get("t")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("<no text>");
+                                println!("  {stamp}  {:<8}  {text}", &v.uid[..v.uid.len().min(8)]);
+                            }
+                            Err(e) => {
+                                bad += 1;
+                                println!("  {stamp}  [NOT VERIFIED: {e}]");
+                            }
                         }
-                        Err(e) => {
-                            bad += 1;
-                            println!("  {stamp}  [NOT VERIFIED: {e}]");
-                        }
-                    },
+                    }
                     Err(e) => {
                         bad += 1;
                         println!("  {stamp}  [unreadable: {e}]");
@@ -190,9 +261,4 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-fn usage_hint(msg: &str) -> ! {
-    eprintln!("{msg}");
-    usage()
 }

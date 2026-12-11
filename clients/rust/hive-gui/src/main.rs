@@ -1,14 +1,12 @@
 //! The desktop client: a real window, no webview, no browser.
 //!
 //! Deliberately thin. All the interesting logic — derivation, sealing, signing,
-//! verification, the wire format — lives in `hive-core` and is already covered by
-//! tests and cross-implementation checks. This file owns pixels, a runtime, and
-//! the small amount of state a window needs.
+//! verification, the settings log, the wire format — lives in `hive-core` and is
+//! covered by tests and cross-implementation checks. This file owns pixels, a
+//! runtime, and the small amount of state a window needs.
 //!
-//! Concurrency model: egui runs on the main thread and must never block. Network
-//! work goes to a Tokio runtime; tasks report back over an `mpsc` channel and ask
-//! for a repaint. That is the whole pattern — there is no shared mutable state
-//! between the UI and the network.
+//! Concurrency: egui runs on the main thread and must never block, so network
+//! work goes to a Tokio runtime and reports back over an `mpsc` channel.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -20,6 +18,7 @@ use hive_core::event::{new_message, open_row, verify_event};
 use hive_core::identity::Identity;
 use hive_core::model::Row;
 use hive_core::rest::Rest;
+use hive_core::settings::{channels_from_log, Channel};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -43,13 +42,19 @@ struct Shown {
     when: String,
     uid: String,
     text: String,
-    /// False when decryption or signature verification failed — shown, not hidden,
-    /// because a client that silently drops bad rows is how tampering goes unseen.
+    /// False when decryption or verification failed. Shown, not hidden: a client
+    /// that silently drops bad rows is how tampering goes unnoticed.
     trusted: bool,
     why: String,
 }
 
 enum Msg {
+    /// Settings log replayed: this is a real server.
+    Ready {
+        server_name: Option<String>,
+        channels: Vec<Channel>,
+        messages: Vec<Shown>,
+    },
     Rows(Vec<Shown>),
     Posted,
     Failed(String),
@@ -66,8 +71,9 @@ struct HiveApp {
 
     secret_input: String,
     server: Option<ServerSecret>,
-    channel: String,
-    room: Option<String>,
+    server_name: Option<String>,
+    channels: Vec<Channel>,
+    current: Option<Channel>,
 
     messages: Vec<Shown>,
     draft: String,
@@ -97,8 +103,9 @@ impl HiveApp {
             identity: load_or_create_identity(),
             secret_input: String::new(),
             server: None,
-            channel: "general".to_string(),
-            room: None,
+            server_name: None,
+            channels: Vec::new(),
+            current: None,
             messages: Vec::new(),
             draft: String::new(),
             status: None,
@@ -107,36 +114,22 @@ impl HiveApp {
         }
     }
 
+    /// Open a server: replay its settings log, then show the first channel.
     fn connect(&mut self) {
         self.error = None;
-        match ServerSecret::from_fragment(&self.secret_input) {
-            Ok(server) => {
-                self.room = Some(server.room_for(&self.channel));
-                self.server = Some(server);
-                self.messages.clear();
-                self.status = Some("connected".into());
-                self.refresh();
+        let server = match ServerSecret::from_fragment(&self.secret_input) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(format!("that secret does not parse: {e}"));
+                return;
             }
-            Err(e) => self.error = Some(format!("that secret does not parse: {e}")),
-        }
-    }
-
-    /// Re-derive the room when the channel name changes.
-    fn set_channel(&mut self, channel: String) {
-        self.channel = channel;
-        if let Some(server) = &self.server {
-            self.room = Some(server.room_for(&self.channel));
-            self.messages.clear();
-            self.refresh();
-        }
-    }
-
-    fn refresh(&mut self) {
-        let (Some(server), Some(room)) = (self.server.clone(), self.room.clone()) else {
-            return;
         };
+
         self.busy = true;
-        self.error = None;
+        self.server = Some(server.clone());
+        self.channels.clear();
+        self.current = None;
+        self.messages.clear();
 
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -146,23 +139,76 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                let rows = rest.recent(&room, 60).await?;
-                Ok::<_, hive_core::Error>(rows)
+
+                // The settings log is what makes this a server rather than a room
+                // of loose rows.
+                let meta_rows = rest.oldest(server.meta_room(), 500).await?;
+                let channels = channels_from_log(&server, &meta_rows)?;
+                let server_name = read_server_name(&server, &meta_rows);
+
+                let messages = match channels.first() {
+                    Some(c) => {
+                        let rows = rest.recent(&c.room, 60).await?;
+                        rows.into_iter()
+                            .map(|row| show(&server, &server_id, &c.room, row))
+                            .collect()
+                    }
+                    None => Vec::new(),
+                };
+
+                Ok::<_, hive_core::Error>((server_name, channels, messages))
             }
             .await;
 
             let msg = match result {
+                Ok((server_name, channels, messages)) => Msg::Ready {
+                    server_name,
+                    channels,
+                    messages,
+                },
                 Err(e) => Msg::Failed(e.to_string()),
-                Ok(rows) => Msg::Rows(rows.into_iter().map(|row| show(&server, &server_id, &room, row)).collect()),
             };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
 
+    fn select(&mut self, channel: Channel) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let server_id = server.id().to_string();
+        self.current = Some(channel.clone());
+        self.messages.clear();
+        self.busy = true;
+
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+                let rows = rest.recent(&channel.room, 60).await?;
+                Ok::<_, hive_core::Error>(
+                    rows.into_iter()
+                        .map(|row| show(&server, &server_id, &channel.room, row))
+                        .collect::<Vec<_>>(),
+                )
+            }
+            .await;
+
+            let msg = match result {
+                Ok(rows) => Msg::Rows(rows),
+                Err(e) => Msg::Failed(e.to_string()),
+            };
             let _ = tx.send(msg);
             ctx.request_repaint();
         });
     }
 
     fn send(&mut self) {
-        let (Some(server), Some(room)) = (self.server.clone(), self.room.clone()) else {
+        let (Some(server), Some(channel)) = (self.server.clone(), self.current.clone()) else {
             return;
         };
         let text = self.draft.trim().to_string();
@@ -182,9 +228,15 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                let sealed =
-                    new_message(&server, &identity, &room, &text, chrono::Utc::now().timestamp_millis())?;
-                rest.insert(server.id(), &room, &sealed.iv, &sealed.ct).await?;
+                let sealed = new_message(
+                    &server,
+                    &identity,
+                    &channel.room,
+                    &text,
+                    chrono::Utc::now().timestamp_millis(),
+                )?;
+                rest.insert(server.id(), &channel.room, &sealed.iv, &sealed.ct)
+                    .await?;
                 Ok::<_, hive_core::Error>(())
             }
             .await;
@@ -196,9 +248,37 @@ impl HiveApp {
             ctx.request_repaint();
         });
     }
+
+    fn refresh_current(&mut self) {
+        if let Some(channel) = self.current.clone() {
+            self.select(channel);
+        }
+    }
 }
 
-/// Decrypt and verify one row, keeping the failures visible.
+/// Read the server's name out of the settings log.
+fn read_server_name(server: &ServerSecret, rows: &[Row]) -> Option<String> {
+    let room = server.meta_room();
+    let mut name = None;
+    for row in rows {
+        if let Ok(event) = open_row(server, room, row) {
+            if verify_event(&event, server.id(), room, row.created_at).is_err() {
+                continue;
+            }
+            if let (Some(k), Some(n)) = (
+                event.get("k").and_then(|v| v.as_str()),
+                event.get("name").and_then(|v| v.as_str()),
+            ) {
+                if k == "server" || k == "rename-server" {
+                    name = Some(n.to_string());
+                }
+            }
+        }
+    }
+    name
+}
+
+/// Decrypt and verify one row, keeping failures visible.
 fn show(server: &ServerSecret, server_id: &str, room: &str, row: Row) -> Shown {
     let when = row.created_at.format("%H:%M:%S").to_string();
 
@@ -206,22 +286,14 @@ fn show(server: &ServerSecret, server_id: &str, room: &str, row: Row) -> Shown {
         Err(e) => Shown {
             id: row.id,
             uid: "????????".into(),
-            text: format!("(cannot read this row: {e})"),
+            text: "(cannot read this row)".into(),
             trusted: false,
             why: e.to_string(),
             when,
         },
         Ok(event) => {
-            let text = event
-                .get("t")
-                .and_then(|t| t.as_str())
-                .unwrap_or("")
-                .to_string();
-            let claimed = event
-                .get("s")
-                .and_then(|s| s.as_str())
-                .unwrap_or("????????")
-                .to_string();
+            let text = event.get("t").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let claimed = event.get("s").and_then(|s| s.as_str()).unwrap_or("????????").to_string();
 
             match verify_event(&event, server_id, room, row.created_at) {
                 Ok(v) => Shown {
@@ -246,12 +318,22 @@ fn show(server: &ServerSecret, server_id: &str, room: &str, row: Row) -> Shown {
 }
 
 impl eframe::App for HiveApp {
-    // egui 0.38 hands the app a root `Ui` rather than a `Context`, and panels are
-    // added inside it in that order (top, bottom, sides, then central).
+    // egui 0.38 hands the app a root `Ui`; panels go inside it in this order.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         while let Ok(msg) = self.rx.try_recv() {
             self.busy = false;
             match msg {
+                Msg::Ready {
+                    server_name,
+                    channels,
+                    messages,
+                } => {
+                    self.server_name = server_name;
+                    self.current = channels.first().cloned();
+                    self.channels = channels;
+                    self.messages = messages;
+                    self.status = Some("connected".into());
+                }
                 Msg::Rows(rows) => {
                     let bad = rows.iter().filter(|m| !m.trusted).count();
                     self.status = Some(format!(
@@ -265,12 +347,8 @@ impl eframe::App for HiveApp {
                     ));
                     self.messages = rows;
                 }
-                Msg::Posted => {
-                    self.refresh();
-                }
-                Msg::Failed(e) => {
-                    self.error = Some(e);
-                }
+                Msg::Posted => self.refresh_current(),
+                Msg::Failed(e) => self.error = Some(e),
             }
         }
 
@@ -284,7 +362,7 @@ impl eframe::App for HiveApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Refresh").clicked() {
-                        self.refresh();
+                        self.refresh_current();
                     }
                     if self.busy {
                         ui.spinner();
@@ -296,7 +374,7 @@ impl eframe::App for HiveApp {
 
         egui::Panel::left("side")
             .resizable(true)
-            .default_size(260.0)
+            .default_size(280.0)
             .show(ui, |ui| {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("INVITE SECRET").small().weak());
@@ -316,27 +394,57 @@ impl eframe::App for HiveApp {
                 ui.separator();
                 ui.add_space(8.0);
 
-                if let Some(server_id) = self.server.as_ref().map(|s| s.id().to_string()) {
-                    ui.label(egui::RichText::new("CHANNEL").small().weak());
-                    let mut channel = self.channel.clone();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut channel).desired_width(f32::INFINITY))
-                        .changed()
-                    {
-                        self.set_channel(channel);
+                if self.server.is_some() {
+                    if let Some(name) = &self.server_name {
+                        ui.label(egui::RichText::new(name).strong());
+                    } else {
+                        ui.label(egui::RichText::new("(unnamed server)").weak());
+                    }
+                    ui.add_space(8.0);
+
+                    ui.label(egui::RichText::new("CHANNELS").small().weak());
+                    let mut pick = None;
+                    for channel in &self.channels {
+                        let selected = self
+                            .current
+                            .as_ref()
+                            .map(|c| c.id == channel.id)
+                            .unwrap_or(false);
+                        if ui
+                            .selectable_label(selected, format!("# {}", channel.name))
+                            .clicked()
+                        {
+                            pick = Some(channel.clone());
+                        }
+                    }
+                    if let Some(c) = pick {
+                        self.select(c);
+                    }
+                    if self.channels.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "This server's settings log declares no channels.",
+                            )
+                            .weak(),
+                        );
                     }
 
                     ui.add_space(12.0);
-                    ui.label(egui::RichText::new("SERVER").small().weak());
-                    ui.label(egui::RichText::new(short(&server_id, 16)).monospace().weak());
-                    ui.add_space(12.0);
-                    let channel = self.channel.clone();
-                    ui.label(egui::RichText::new(format!("encrypted · {channel}")).weak());
+                    if let Some(server) = &self.server {
+                        ui.label(egui::RichText::new("SERVER ID").small().weak());
+                        ui.label(
+                            egui::RichText::new(short(server.id(), 16))
+                                .monospace()
+                                .weak(),
+                        );
+                    }
                 } else {
                     ui.label(
                         egui::RichText::new(
                             "Paste a server's secret to open it.\n\n\
-                             Nothing here is sent to a server: the key\nderives everything locally.",
+                             The key derives everything locally: the\n\
+                             backend never learns the server's name,\n\
+                             its channels or its messages.",
                         )
                         .weak(),
                     );
@@ -349,7 +457,7 @@ impl eframe::App for HiveApp {
                 ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
             }
             ui.horizontal(|ui| {
-                let can_send = self.server.is_some();
+                let can_send = self.current.is_some();
                 ui.add_enabled_ui(can_send, |ui| {
                     let response = ui.add_sized(
                         [ui.available_width() - 90.0, 30.0],
@@ -358,8 +466,8 @@ impl eframe::App for HiveApp {
                             .desired_width(f32::INFINITY),
                     );
 
-                    let entered = response.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let entered =
+                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                     if (ui.button("Send").clicked() || entered) && !self.draft.trim().is_empty() {
                         self.send();
@@ -402,14 +510,13 @@ impl eframe::App for HiveApp {
                             )
                             .on_hover_text(format!("row #{}", m.id));
                             ui.label(
-                                egui::RichText::new(&m.uid)
-                                    .small()
-                                    .monospace()
-                                    .color(if m.trusted {
+                                egui::RichText::new(&m.uid).small().monospace().color(
+                                    if m.trusted {
                                         egui::Color32::from_rgb(120, 170, 220)
                                     } else {
                                         egui::Color32::from_rgb(220, 90, 90)
-                                    }),
+                                    },
+                                ),
                             );
                             ui.label(&m.text);
                         });
@@ -434,8 +541,8 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
-/// The identity persists across launches, because a client whose uid changes every
-/// time it starts is not a client anyone can talk to.
+/// The identity persists across launches: a client whose uid changes every time
+/// it starts is not a client anyone can reply to.
 fn load_or_create_identity() -> Identity {
     let path = identity_path();
 

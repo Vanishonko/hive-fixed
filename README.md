@@ -44,14 +44,29 @@ wrote it, so correctness is cross-implementation and not self-referential.
 - The reference verifier's exact rules: version, uid binding, 10-minute clock skew
 - AES-GCM envelopes with the room as AAD, `0x00`-prefixed deflate for long rows
 - Layered `iv` prefixes (`e<n>:`, `x:`, `c<v>:`)
+- **The settings log**: `{k:"server"}` and `{k:"channel"}` events, replayed the way
+  `applyMeta` does, so a server created here has a name and channels
 - Read, decrypt and verify a channel; post a signed message
+
+A created server is readable by the web client's own modules end to end:
+
+```
+$ node tools/verify-interop.mjs <secret>
+settings log: 2 row(s) in the meta room
+server name: Rust test server
+channels:    #general
+
+#general (id UvKb2VU0WR_dd5jE) — 1 message(s)
+  #2128 VERIFIED  Z8b9P-CbbZJSRr1tC9RwXz  does the settings log work?
+
+1 verified, 0 failed — checked by the web client's own modules
+```
 
 ### What is not built yet
 
-- The settings log, so a real Hive client cannot yet open a server we create
-  (we can read and write a channel; we cannot yet declare one exists)
 - Protected servers (rotated keys, write tokens) — only the direct-insert path
-- Realtime, presence, typing, files, replies/reactions, and the UI beyond a list
+- Realtime, presence, typing, files, replies/reactions
+- The web client's `net`/`state`/`ui` layers: today only its crypto core exists
 
 ## Build and run
 

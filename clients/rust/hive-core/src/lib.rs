@@ -24,5 +24,6 @@ pub mod identity;
 pub mod layer;
 pub mod model;
 pub mod rest;
+pub mod settings;
 
 pub use error::{Error, Result};
