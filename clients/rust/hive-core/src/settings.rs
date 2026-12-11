@@ -110,13 +110,23 @@ pub fn make_channel(server: &ServerSecret, name: &str) -> Result<Channel> {
 /// `rename-channel` renames it, and ids are stable. Invalid or unverifiable rows
 /// are skipped rather than failing the whole log — one bad row must not make a
 /// server unreadable, and upstream skips them too.
-pub fn channels_from_log(server: &ServerSecret, rows: &[Row]) -> Result<Vec<Channel>> {
+///
+/// This variant takes the row opener, because on a protected server the settings
+/// log itself is sealed with epoch keys and only `ServerState` knows which.
+pub fn channels_from_log_with<F>(
+    server: &ServerSecret,
+    rows: &[Row],
+    open: F,
+) -> Result<Vec<Channel>>
+where
+    F: Fn(&Row) -> Result<Value>,
+{
     let room = server.meta_room();
     let mut channels: Vec<Channel> = Vec::new();
     let mut skipped = 0usize;
 
     for row in rows {
-        let event = match open_row(server, room, row) {
+        let event = match open(row) {
             Ok(e) => e,
             Err(_) => {
                 skipped += 1;
@@ -169,6 +179,13 @@ pub fn channels_from_log(server: &ServerSecret, rows: &[Row]) -> Result<Vec<Chan
     }
 
     Ok(channels)
+}
+
+/// Replay a meta log sealed with the base server key (an unprotected server).
+pub fn channels_from_log(server: &ServerSecret, rows: &[Row]) -> Result<Vec<Channel>> {
+    channels_from_log_with(server, rows, |row| {
+        open_row(server, server.meta_room(), row)
+    })
 }
 
 #[cfg(test)]

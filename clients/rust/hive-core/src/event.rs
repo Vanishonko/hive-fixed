@@ -92,10 +92,47 @@ pub fn new_event_at(
     epoch: u32,
     identity: &Identity,
     room: &str,
-    mut obj: Map<String, Value>,
+    obj: Map<String, Value>,
     ts_ms: i64,
     allow_zip: bool,
 ) -> Result<SealedEvent> {
+    let event = sign_object(identity, server_id, room, obj, ts_ms)?;
+
+    let mut sealed = seal_event(key, room, &event, allow_zip)?;
+    if epoch > 0 {
+        sealed.iv = format!("e{epoch}:{}", sealed.iv);
+    }
+    Ok(sealed)
+}
+
+/// Build a signed, sealed **key event**: sealed with `kx` under an `x:` prefix.
+///
+/// Key events are the one kind of settings row that uses a different key from the
+/// server key, because a member who is not yet in the roster must still be able to
+/// read the event that lets them in (upstream `postKeyRows`).
+pub fn new_key_event(
+    kx: &[u8; crate::crypto::KEY_LEN],
+    server_id: &str,
+    identity: &Identity,
+    room: &str,
+    obj: Map<String, Value>,
+    ts_ms: i64,
+) -> Result<SealedEvent> {
+    let event = sign_object(identity, server_id, room, obj, ts_ms)?;
+    let mut sealed = seal_event(kx, room, &event, false)?;
+    sealed.iv = format!("x:{}", sealed.iv);
+    Ok(sealed)
+}
+
+/// Add the envelope fields and sign. Key order is canonicalised later; `sig` is
+/// over everything else.
+fn sign_object(
+    identity: &Identity,
+    server_id: &str,
+    room: &str,
+    mut obj: Map<String, Value>,
+    ts_ms: i64,
+) -> Result<Value> {
     obj.insert("s".into(), json!(identity.uid()));
     obj.insert("v".into(), json!(2));
     obj.insert("nc".into(), json!(b64u(&random_bytes(12)?)));
@@ -106,13 +143,7 @@ pub fn new_event_at(
     let sig = identity.sign(signing_payload(&unsigned, server_id, room).as_bytes());
 
     obj.insert("sig".into(), json!(sig));
-    let event = Value::Object(obj);
-
-    let mut sealed = seal_event(key, room, &event, allow_zip)?;
-    if epoch > 0 {
-        sealed.iv = format!("e{epoch}:{}", sealed.iv);
-    }
-    Ok(sealed)
+    Ok(Value::Object(obj))
 }
 
 /// Seal an already-signed event, compressing only when it would not fit.

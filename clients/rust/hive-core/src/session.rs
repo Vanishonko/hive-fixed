@@ -97,6 +97,28 @@ impl ServerState {
         }
     }
 
+    /// Sign and seal an arbitrary event at the current epoch.
+    ///
+    /// Used for settings-log writes (rename, new channel) as well as messages, so a
+    /// protected server's governance goes through the same gate as its chat.
+    pub fn seal_event(
+        &self,
+        identity: &Identity,
+        room: &str,
+        obj: serde_json::Map<String, Value>,
+        ts_ms: i64,
+    ) -> Result<SealedEvent> {
+        let epoch = self.epoch();
+        let key = self.ring.key(epoch).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "this device does not have server key version {epoch}, so it cannot post. \
+                 Someone in the server has to let it in again."
+            ))
+        })?;
+
+        new_event_at(self.secret.id(), key, epoch, identity, room, obj, ts_ms, false)
+    }
+
     /// Sign and seal a message to send into `room`.
     pub fn seal_message(
         &self,
@@ -105,29 +127,10 @@ impl ServerState {
         text: &str,
         ts_ms: i64,
     ) -> Result<SealedEvent> {
-        let epoch = self.epoch();
-
-        let key = self.ring.key(epoch).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "this device does not have server key version {epoch}, so it cannot post. \
-                 Someone in the server has to let it in again."
-            ))
-        })?;
-
         let mut obj = serde_json::Map::new();
         obj.insert("k".into(), serde_json::json!("msg"));
         obj.insert("t".into(), serde_json::json!(text));
-
-        new_event_at(
-            self.secret.id(),
-            key,
-            epoch,
-            identity,
-            room,
-            obj,
-            ts_ms,
-            true,
-        )
+        self.seal_event(identity, room, obj, ts_ms)
     }
 
     /// Append a sealed row: direct insert when unprotected, `hive_post` when not.

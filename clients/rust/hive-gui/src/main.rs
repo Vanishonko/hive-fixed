@@ -8,12 +8,12 @@
 
 mod theme;
 
-use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, Color32, RichText};
 use hive_core::config::SupabaseConfig;
-use hive_core::crypto::{unb64u, ServerSecret};
+use hive_core::crypto::ServerSecret;
+use hive_core::identity_store;
 use hive_core::event::{new_message, open_row, verify_event};
 use hive_core::identity::Identity;
 use hive_core::model::Row;
@@ -41,12 +41,12 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 720.0])
             .with_min_inner_size([620.0, 460.0])
-            .with_title("Hive"),
+            .with_title("Hive Light"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Hive",
+        "Hive Light",
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
@@ -520,53 +520,10 @@ fn paste_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// The identity persists across launches and is shared with the CLI, so both are
+/// the same "device" and see the same servers. See `identity_store` for why.
 fn load_or_create_identity() -> Identity {
-    let path = identity_path();
-
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-
-        match lines.as_slice() {
-            // Two lines: signing scalar, then ECDH scalar.
-            [sign, ecdh] => {
-                if let (Ok(s), Ok(e)) = (unb64u(sign), unb64u(ecdh)) {
-                    if let Ok(id) = Identity::from_parts(&s, &e) {
-                        return id;
-                    }
-                }
-            }
-            // A file from before ECDH existed: keep the signing identity (so the uid
-            // other people see does not change) and mint the ECDH half, then rewrite.
-            [sign] => {
-                if let Ok(id) = Identity::from_b64(sign) {
-                    save_identity(&path, &id);
-                    return id;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let id = Identity::generate();
-    save_identity(&path, &id);
-    id
-}
-
-fn save_identity(path: &std::path::Path, id: &Identity) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(
-        path,
-        format!("{}\n{}\n", id.private_b64(), id.ecdh_private_b64()),
-    );
-}
-
-fn identity_path() -> PathBuf {
-    let base = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("hive-rust").join("identity.b64")
+    identity_store::load_or_create(&identity_store::default_path())
 }
 
 // ---------------------------------------------------------------- widgets

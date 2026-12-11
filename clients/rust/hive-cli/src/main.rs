@@ -14,11 +14,18 @@
 use hive_core::{
     config::SupabaseConfig,
     crypto::ServerSecret,
-    event::{new_message, open_row, verify_event},
+    event::new_message,
     identity::Identity,
+    identity_store,
     rest::Rest,
+    session::ServerState,
     settings::{self, Channel},
 };
+
+/// This device's identity, shared with the GUI so both see the same servers.
+fn device_identity() -> Identity {
+    identity_store::load_or_create(&identity_store::default_path())
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -27,6 +34,8 @@ fn usage() -> ! {
          usage:\n  \
          hive probe                        can we reach the backend?\n  \
          hive create [text] [channel]      new server: settings log + first message\n  \
+         hive join <invite link>           knock on a protected server's lobby\n  \
+         hive say <secret> <text>          post into its first channel\n  \
          hive channels [secret]            replay the settings log (or HIVE_SECRET)\n  \
          hive tail [secret] [channel-id]   decrypt and verify a channel\n  \
          hive recent <room> [limit]        raw rows, no decryption\n\
@@ -106,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
             let channel_name = args.get(2).cloned().unwrap_or_else(|| "general".into());
 
             let server = ServerSecret::generate()?;
-            let identity = Identity::generate();
+            let identity = device_identity();
             let channel = settings::make_channel(&server, &channel_name)?;
             let now = chrono::Utc::now().timestamp_millis();
 
@@ -153,18 +162,119 @@ async fn main() -> anyhow::Result<()> {
             println!("Read it back with:  hive tail {}", server.fragment());
         }
 
+        "join" => {
+            let rest = api()?;
+            let link = args
+                .get(1)
+                .cloned()
+                .or_else(|| std::env::var("HIVE_INVITE").ok())
+                .unwrap_or_else(|| {
+                    eprintln!("join needs an invite link, or set HIVE_INVITE");
+                    usage()
+                });
+            let identity = device_identity();
+
+            println!("device     {}", identity.uid());
+            println!("invite     {link}");
+            println!();
+            println!("opening the invite and asking to be let in…");
+
+            let secret = hive_core::invite::join(
+                &rest,
+                &identity,
+                &link,
+                "Hive Light",
+                20,
+                std::time::Duration::from_secs(3),
+            )
+            .await?;
+
+            println!();
+            println!("joined!");
+            println!("server id  {}", secret.id());
+            println!("secret     {}", secret.fragment());
+            println!();
+            println!("Open it with:  hive tail {}", secret.fragment());
+        }
+
+        "say" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "say");
+            let text = args
+                .iter()
+                .skip(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            if text.trim().is_empty() {
+                eprintln!("say needs a message: hive say <secret> <text>");
+                usage();
+            }
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+
+            if !state.unlocked() {
+                anyhow::bail!(
+                    "this device does not have server key version {}, so it cannot post",
+                    state.epoch()
+                );
+            }
+
+            let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+            let channel = settings::channels_from_log_with(&state.secret, &meta, |row| {
+                state.open(state.secret.meta_room(), row)
+            })?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no channels in the settings log"))?;
+
+            let sealed = state.seal_message(
+                &identity,
+                &channel.room,
+                text.trim(),
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+
+            let row = state.post(&rest, &channel.room, &sealed).await?;
+
+            println!(
+                "posted row {} to #{} ({}){}",
+                row.id,
+                channel.name,
+                if state.is_protected() {
+                    format!("protected, key version {}", state.epoch())
+                } else {
+                    "unprotected".to_string()
+                },
+                if sealed.zipped { ", deflated" } else { "" }
+            );
+        }
+
         "channels" => {
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "channels");
-            let server = ServerSecret::from_fragment(&fragment)?;
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
 
-            let meta_rows = rest.oldest(server.meta_room(), 500).await?;
-            let channels = settings::channels_from_log(&server, &meta_rows)?;
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let meta_rows = rest.oldest(state.secret.meta_room(), 500).await?;
+
+            let channels = settings::channels_from_log_with(&state.secret, &meta_rows, |row| {
+                state.open(state.secret.meta_room(), row)
+            })?;
 
             println!(
-                "{} settings row(s), {} channel(s):",
+                "{} settings row(s), {} channel(s){}",
                 meta_rows.len(),
-                channels.len()
+                channels.len(),
+                if state.is_protected() {
+                    format!(" · protected, key version {}", state.epoch())
+                } else {
+                    String::new()
+                }
             );
             for c in &channels {
                 println!("  #{}  id={}  room={}", c.name, c.id, c.room);
@@ -174,8 +284,20 @@ async fn main() -> anyhow::Result<()> {
         "tail" => {
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "tail");
-            let server = ServerSecret::from_fragment(&fragment)?;
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
             let limit = limit_arg(args.get(3), 20);
+
+            let state = ServerState::load(&rest, server, &identity).await?;
+
+            if !state.unlocked() {
+                println!(
+                    "this server is protected at key version {}, which this device does not \
+                     have: rows sealed with it cannot be read. Join through an invite to be \
+                     let in.",
+                    state.epoch()
+                );
+            }
 
             // Resolve the channel: an explicit id, or whatever the settings log
             // says exists.
@@ -183,18 +305,20 @@ async fn main() -> anyhow::Result<()> {
                 Some(id) => Channel {
                     id: id.clone(),
                     name: id.clone(),
-                    room: server.room_for(id),
+                    room: state.secret.room_for(id),
                 },
                 None => {
-                    let meta_rows = rest.oldest(server.meta_room(), 500).await?;
-                    settings::channels_from_log(&server, &meta_rows)?
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "the settings log declares no channels — is this a Hive server?"
-                            )
-                        })?
+                    let meta_rows = rest.oldest(state.secret.meta_room(), 500).await?;
+                    settings::channels_from_log_with(&state.secret, &meta_rows, |row| {
+                        state.open(state.secret.meta_room(), row)
+                    })?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the settings log declares no channels — is this a Hive server?"
+                        )
+                    })?
                 }
             };
 
@@ -213,9 +337,14 @@ async fn main() -> anyhow::Result<()> {
             let mut bad = 0;
             for row in rows.iter().rev() {
                 let stamp = row.created_at.format("%Y-%m-%d %H:%M:%S");
-                match open_row(&server, &channel.room, row) {
+                match state.open(&channel.room, row) {
                     Ok(event) => {
-                        match verify_event(&event, server.id(), &channel.room, row.created_at) {
+                        match hive_core::event::verify_event(
+                            &event,
+                            state.secret.id(),
+                            &channel.room,
+                            row.created_at,
+                        ) {
                             Ok(v) => {
                                 let text = event
                                     .get("t")
@@ -302,8 +431,8 @@ async fn main() -> anyhow::Result<()> {
             let t1 = Instant::now();
             let mut ok = 0usize;
             for row in &rows {
-                let event = open_row(&server, &room, row)?;
-                verify_event(&event, server.id(), &room, row.created_at)?;
+                let event = hive_core::event::open_row(&server, &room, row)?;
+                hive_core::event::verify_event(&event, server.id(), &room, row.created_at)?;
                 ok += 1;
             }
             let open = t1.elapsed();

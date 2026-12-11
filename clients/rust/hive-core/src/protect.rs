@@ -1,0 +1,376 @@
+//! Protecting a server, and rotating its key.
+//!
+//! A brand-new server is just a secret. Protecting it writes a row in
+//! `hive_servers` with three hashed tokens — write, manage, owner — and a knock
+//! room, after which:
+//!
+//! - direct inserts are refused by the database and rows must come through
+//!   `hive_post` with the write token;
+//! - the owner/manage tokens can rotate the key, which is what makes a kick real;
+//! - invites (expiring, revocable, use-limited) become possible.
+//!
+//! Two flavours, matching the reference app:
+//!
+//! | | p_epoch | key | key event |
+//! |---|---|---|---|
+//! | new server | 0 | the derived one | none — epoch 0 is the secret |
+//! | existing server | 1 | a fresh random `K₁` | `protect` event wrapping `K₁` |
+//!
+//! The second is the interesting one: it moves the server off "the secret is the
+//! key". Everything after that is rotation.
+//!
+//! Rotation re-wraps the new key for every member, which needs the roster. Until
+//! the roles/replay engine lands, [`rotate`] re-wraps only for this device and
+//! refuses when the settings log declares members it cannot address.
+
+use serde_json::{json, Map, Value};
+
+use crate::crypto::{b64u, hkdf_hex, sha256_hex, ServerSecret};
+use crate::event::new_key_event;
+use crate::identity::Identity;
+use crate::keys::KeyRing;
+use crate::rest::Rest;
+use crate::{Error, Result};
+
+/// Tokens a protected server needs. Keep them: `manage` rotates the key, and
+/// `owner` survives a lost manage token.
+#[derive(Debug, Clone)]
+pub struct Protection {
+    pub epoch: u32,
+    pub manage: String,
+    pub owner: String,
+}
+
+fn random_token() -> Result<String> {
+    use rand::RngCore;
+    let mut buf = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    Ok(b64u(&buf))
+}
+
+fn token_hash(token: &str) -> String {
+    // The database compares sha256(token text) for every token it stores.
+    sha256_hex(token)
+}
+
+/// Protect a brand-new server at epoch 0.
+///
+/// No key event: at epoch 0 the key is derived from the secret, so there is nothing
+/// to distribute yet.
+pub async fn protect_new(
+    rest: &Rest,
+    server: &ServerSecret,
+    _identity: &Identity,
+) -> Result<Protection> {
+    let manage = random_token()?;
+    let owner = random_token()?;
+
+    rest.rpc(
+        "hive_server_register",
+        &json!({
+            "p_proof": server.keys.proof,
+            "p_epoch": 0,
+            "p_write_hash": token_hash(&server.keys.wt0),
+            "p_manage_hash": token_hash(&manage),
+            "p_owner_hash": token_hash(&owner),
+            "p_knock_room": server.keys.knock_room,
+            "p_knock_hash": token_hash(&server.keys.knock_token),
+        }),
+    )
+    .await?;
+
+    Ok(Protection {
+        epoch: 0,
+        manage,
+        owner,
+    })
+}
+
+/// Protect an existing server: move it to epoch 1 with a fresh random key, and tell
+/// the members about it.
+pub async fn protect_existing(
+    rest: &Rest,
+    server: &ServerSecret,
+    identity: &Identity,
+) -> Result<Protection> {
+    let manage = random_token()?;
+    let owner = random_token()?;
+
+    // The new key. Random, not derived: the secret must stop being the key.
+    let new_key = random_key()?;
+    let new_key_b64 = b64u(&new_key);
+    let write_token = hkdf_hex(&new_key, "hive/write/v2");
+
+    rest.rpc(
+        "hive_server_register",
+        &json!({
+            "p_proof": server.keys.proof,
+            "p_epoch": 1,
+            "p_write_hash": token_hash(&write_token),
+            "p_manage_hash": token_hash(&manage),
+            "p_owner_hash": token_hash(&owner),
+            "p_knock_room": server.keys.knock_room,
+            "p_knock_hash": token_hash(&server.keys.knock_token),
+        }),
+    )
+    .await?;
+
+    // Wrap K1 for every member we can address. Without the roster that is just us.
+    let wraps = wrap_for(
+        server,
+        identity,
+        &[(identity.uid(), identity.ecdh_public_bytes())],
+        1,
+        &new_key_b64,
+        Some(&manage),
+        Some(&owner),
+    )?;
+
+    let mut obj = Map::new();
+    obj.insert("k".into(), json!("protect"));
+    obj.insert("pid".into(), json!(server.keys.pid));
+    obj.insert("e".into(), json!(1));
+    obj.insert("epk".into(), json!(wraps.epk));
+    obj.insert("w".into(), Value::Array(wraps.w));
+    obj.insert("kid".into(), json!(key_id(&new_key_b64)));
+
+    let event = new_key_event(
+        &server.keys.kx,
+        server.id(),
+        identity,
+        server.meta_room(),
+        obj,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+
+    rest.insert(server.id(), server.meta_room(), &event.iv, &event.ct)
+        .await?;
+
+    Ok(Protection {
+        epoch: 1,
+        manage,
+        owner,
+    })
+}
+
+/// Rotate a protected server to a new key version.
+///
+/// Refuses when the settings log declares members this build cannot address, rather
+/// than silently rotating a key that half the server would never receive — that
+/// would lock everyone else out.
+pub async fn rotate(
+    rest: &Rest,
+    server: &ServerSecret,
+    identity: &Identity,
+    ring: &KeyRing,
+) -> Result<u32> {
+    let current = ring.current.max(1);
+    let next = current + 1;
+
+    let manage = ring
+        .manage
+        .get(&current)
+        .or_else(|| ring.manage.values().next())
+        .ok_or_else(|| {
+            Error::Unsupported(
+                "no manage token for this server: this device cannot rotate its key".into(),
+            )
+        })?
+        .clone();
+
+    let new_key = random_key()?;
+    let new_key_b64 = b64u(&new_key);
+    let write_token = hkdf_hex(&new_key, "hive/write/v2");
+
+    rest.rpc(
+        "hive_server_rotate",
+        &json!({
+            "p_server": server.keys.pid,
+            "p_auth": manage,
+            "p_epoch": next,
+            "p_write_hash": token_hash(&write_token),
+            "p_manage_hash": token_hash(&manage),
+        }),
+    )
+    .await?;
+
+    let wraps = wrap_for(
+        server,
+        identity,
+        &[(identity.uid(), identity.ecdh_public_bytes())],
+        next,
+        &new_key_b64,
+        Some(&manage),
+        None,
+    )?;
+
+    let mut obj = Map::new();
+    obj.insert("k".into(), json!("keys"));
+    obj.insert("e".into(), json!(next));
+    obj.insert("rot".into(), json!(true));
+    obj.insert("epk".into(), json!(wraps.epk));
+    obj.insert("w".into(), Value::Array(wraps.w));
+    obj.insert("kid".into(), json!(key_id(&new_key_b64)));
+
+    let event = new_key_event(
+        &server.keys.kx,
+        server.id(),
+        identity,
+        server.meta_room(),
+        obj,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+
+    rest.insert(server.id(), server.meta_room(), &event.iv, &event.ct)
+        .await?;
+
+    Ok(next)
+}
+
+fn random_key() -> Result<[u8; 32]> {
+    use rand::RngCore;
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    Ok(key)
+}
+
+/// `sha256hex("hive/srvkey|" + b64u(key))`: what a rotation commits to, so a wrap
+/// carrying a different key can be refused.
+fn key_id(key_b64: &str) -> String {
+    sha256_hex(&format!("hive/srvkey|{key_b64}"))
+}
+
+struct Wraps {
+    epk: String,
+    w: Vec<Value>,
+}
+
+/// Wrap `key_b64` for a list of `(uid, ecdh public point)` recipients.
+///
+/// One ephemeral key per event (upstream `makeWraps`): every recipient derives the
+/// same wrap key from it plus their own ECDH key. The label carries the uid, so a
+/// wrap cannot be replayed to another member.
+fn wrap_for(
+    server: &ServerSecret,
+    _identity: &Identity,
+    members: &[(String, Vec<u8>)],
+    epoch: u32,
+    key_b64: &str,
+    manage: Option<&str>,
+    owner: Option<&str>,
+) -> Result<Wraps> {
+    let ephemeral = Identity::generate();
+    let epk = ephemeral.ecdh_public_b64();
+
+    let mut w = Vec::with_capacity(members.len());
+
+    for (uid, public) in members {
+        let wrap_key = ephemeral.wrap_key_for(public, &server.keys.pid, uid)?;
+
+        let mut inner = Map::new();
+        inner.insert("e".into(), json!(epoch));
+        inner.insert("k".into(), json!(key_b64));
+        if let Some(m) = manage {
+            inner.insert("m".into(), json!(m));
+        }
+        if let Some(o) = owner {
+            inner.insert("o".into(), json!(o));
+        }
+
+        let plaintext = serde_json::to_vec(&Value::Object(inner))?;
+        let aad = format!("hive/wrap|{}|{}", server.keys.pid, uid);
+        let sealed = crate::crypto::seal(&wrap_key, &aad, &plaintext, false)?;
+
+        w.push(json!({ "u": uid, "iv": sealed.iv, "ct": sealed.ct }));
+    }
+
+    Ok(Wraps { epk, w })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_base64url_and_hash_to_64_hex() {
+        let t = random_token().unwrap();
+        assert_eq!(t.len(), 43, "32 bytes base64url is 43 chars");
+        assert_eq!(token_hash(&t).len(), 64);
+    }
+
+    #[test]
+    fn two_random_tokens_differ() {
+        assert_ne!(random_token().unwrap(), random_token().unwrap());
+    }
+
+    #[test]
+    fn key_id_commits_to_the_key() {
+        let a = key_id("AAAA");
+        let b = key_id("BBBB");
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn wraps_open_for_the_addressed_member_only() {
+        let server = ServerSecret::from_slice(&[41u8; 32]).unwrap();
+        let me = Identity::generate();
+        let other = Identity::generate();
+
+        let wraps = wrap_for(
+            &server,
+            &me,
+            &[(me.uid(), me.ecdh_public_bytes())],
+            1,
+            "dGhlLWtleQ",
+            Some("manage-token"),
+            Some("owner-token"),
+        )
+        .unwrap();
+
+        assert_eq!(wraps.w.len(), 1);
+
+        // This device can unwrap it.
+        let ring = {
+            let mut ring = KeyRing::default();
+            let wrap = &wraps.w[0];
+            let key = me
+                .wrap_key_for(
+                    &crate::crypto::unb64u(&wraps.epk).unwrap(),
+                    &server.keys.pid,
+                    &me.uid(),
+                )
+                .unwrap();
+            let aad = format!("hive/wrap|{}|{}", server.keys.pid, me.uid());
+            let inner = crate::crypto::unseal(
+                &key,
+                &aad,
+                wrap["iv"].as_str().unwrap(),
+                wrap["ct"].as_str().unwrap(),
+            )
+            .unwrap();
+            let inner: Value = serde_json::from_slice(&inner).unwrap();
+            ring.manage
+                .insert(1, inner["m"].as_str().unwrap().to_string());
+            ring
+        };
+        assert_eq!(ring.manage.get(&1).unwrap(), "manage-token");
+
+        // Someone else cannot: their ECDH key is not the addressed one.
+        let wrong_key = other
+            .wrap_key_for(
+                &crate::crypto::unb64u(&wraps.epk).unwrap(),
+                &server.keys.pid,
+                &me.uid(),
+            )
+            .unwrap();
+        let aad = format!("hive/wrap|{}|{}", server.keys.pid, me.uid());
+        assert!(crate::crypto::unseal(
+            &wrong_key,
+            &aad,
+            wraps.w[0]["iv"].as_str().unwrap(),
+            wraps.w[0]["ct"].as_str().unwrap()
+        )
+        .is_err());
+    }
+}

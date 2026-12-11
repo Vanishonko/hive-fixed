@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "hive-gui"
+name = "hivelight"
 path = "src/main.rs"
 
 [dependencies]

@@ -15,15 +15,19 @@
 //! produce a client that silently derives different keys, so the interface is
 //! left out rather than stubbed with a plausible-looking wrong value.
 
+pub mod account;
 pub mod canon;
 pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod event;
 pub mod identity;
+pub mod identity_store;
+pub mod invite;
 pub mod keys;
 pub mod layer;
 pub mod model;
+pub mod protect;
 pub mod rest;
 pub mod session;
 pub mod settings;
