@@ -202,6 +202,7 @@ enum UiAction {
     Reply(i64),
     Edit(i64),
     Delete(i64),
+    Save(hive_core::files::FileRef),
 }
 
 enum Msg {
@@ -2182,6 +2183,187 @@ impl HiveApp {
         }
     }
 
+    /// Pick a file, seal it, upload it, and send the message that references it.
+    fn attach_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Attach a file")
+            .pick_file()
+        else {
+            return;
+        };
+
+        let (Some(state), Some(channel)) = (self.server.clone(), self.current.clone()) else {
+            return;
+        };
+
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.error = Some(format!("could not read {}: {e}", path.display()));
+                return;
+            }
+        };
+
+        let size = bytes.len() as u64;
+        if hive_core::files::needs_big(size) {
+            self.error = Some(format!(
+                "{} is {} — over the {} this build uploads. Big files need the trusted tier, \
+                 which is not implemented yet.",
+                path.display(),
+                hive_core::files::human_size(size),
+                hive_core::files::human_size(hive_core::files::MAX_FILE)
+            ));
+            return;
+        }
+
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        let mime = hive_core::files::guess_mime(&name);
+        let caption = self.draft.trim().to_string();
+
+        self.draft.clear();
+        self.busy = true;
+        self.error = None;
+        self.status = Some(format!(
+            "uploading {} ({})…",
+            name,
+            hive_core::files::human_size(size)
+        ));
+
+        let identity = self.identity.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+
+                // The encrypted/plaintext decision mirrors the row rule.
+                let encrypted = state.epoch() > 0
+                    || state.ring.channel_current(&channel.id).is_some();
+
+                let storage_path = hive_core::files::random_path(state.secret.id());
+
+                let (iv, payload, content_type) = if encrypted {
+                    let (iv, ciphertext) = hive_core::files::seal_file(
+                        &state,
+                        Some(&channel.id),
+                        &storage_path,
+                        &bytes,
+                    )?;
+                    (Some(iv), ciphertext, "application/octet-stream")
+                } else {
+                    (None, bytes, mime.as_str())
+                };
+
+                rest.upload_object(hive_core::files::BUCKET, &storage_path, payload, content_type)
+                    .await?;
+
+                let reference = hive_core::files::FileRef {
+                    p: storage_path,
+                    name,
+                    mime,
+                    size,
+                    iv,
+                    b: None,
+                };
+
+                let mut obj = hive_core::actions::message_payload(caption.trim(), None);
+                obj.insert("f".into(), serde_json::json!([reference]));
+
+                let sealed = state.seal_action(
+                    &identity,
+                    &channel,
+                    obj,
+                    chrono::Utc::now().timestamp_millis(),
+                )?;
+
+                state.post(&rest, &channel.room, &sealed).await?;
+                Ok::<_, hive_core::Error>(())
+            }
+            .await;
+
+            let _ = tx.send(match result {
+                Ok(()) => Msg::Posted,
+                Err(e) => Msg::Failed(format!("attach: {e}")),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Download an attachment, decrypt it and write it into the user's Downloads folder.
+    fn save_attachment(&mut self, file: hive_core::files::FileRef) {
+        let (Some(state), Some(channel)) = (self.server.clone(), self.current.clone()) else {
+            return;
+        };
+
+        self.busy = true;
+        self.status = Some(format!("fetching {}…", file.name));
+
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+
+                let bytes = rest.download_object(file.bucket(), &file.p).await?;
+
+                let plain = match &file.iv {
+                    Some(iv) => {
+                        hive_core::files::open_file(&state, Some(&channel.id), &file.p, iv, &bytes)?
+                    }
+                    None => bytes,
+                };
+
+                // Downloads: %USERPROFILE%\Downloads on Windows, ~/Downloads elsewhere.
+                let base = std::env::var("USERPROFILE")
+                    .or_else(|_| std::env::var("HOME"))
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let downloads = base.join("Downloads");
+                let dir = if downloads.is_dir() { downloads } else { base };
+
+                let safe = std::path::Path::new(&file.name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "attachment".to_string());
+
+                let mut target = dir.join(&safe);
+
+                // Never overwrite silently: add a numeric suffix.
+                let mut counter = 1;
+                while target.exists() {
+                    target = dir.join(format!(
+                        "{}-{counter}-{safe}",
+                        std::path::Path::new(&safe)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".into())
+                    ));
+                    counter += 1;
+                }
+
+                std::fs::write(&target, &plain).map_err(|e| {
+                    hive_core::Error::Crypto(format!("could not write {}: {e}", target.display()))
+                })?;
+
+                Ok::<_, hive_core::Error>(target.display().to_string())
+            }
+            .await;
+
+            let _ = tx.send(match result {
+                Ok(path) => Msg::Failed(format!("saved to {path}")),
+                Err(e) => Msg::Failed(format!("download failed: {e}")),
+            });
+            ctx.request_repaint();
+        });
+    }
+
     /// Apply one live row without refetching the channel.
     ///
     /// New messages append, and edits, deletes and reactions re-fold from the log
@@ -3129,6 +3311,7 @@ impl HiveApp {
                             }
                         }
                         UiAction::Delete(target) => self.delete_message(target),
+                        UiAction::Save(file) => self.save_attachment(file),
                     }
                 }
             });
@@ -3235,16 +3418,29 @@ impl HiveApp {
                                 .corner_radius(6)
                                 .inner_margin(egui::Margin::symmetric(9, 4))
                                 .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "📎  {} · {}",
-                                            file.name,
-                                            file.human_size()
+                                    let label = format!(
+                                        "📎  {} · {}",
+                                        file.name,
+                                        file.human_size()
+                                    );
+
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(label)
+                                                    .size(12.0)
+                                                    .color(self.palette.link),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} · {} — click to save",
+                                            file.mime, file.p
                                         ))
-                                        .size(12.0)
-                                        .color(self.palette.link),
-                                    )
-                                    .on_hover_text(format!("{} · {}", file.mime, file.p));
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::Save(file.clone()));
+                                    }
                                 });
                         }
                     });
@@ -3253,7 +3449,8 @@ impl HiveApp {
                 if !m.reactions.is_empty() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for (emoji, count) in &m.reactions {                            let mine_here = m.mine.iter().any(|e| e == emoji);
+                        for (emoji, count) in &m.reactions {
+                            let mine_here = m.mine.iter().any(|e| e == emoji);
                             if reaction_chip(ui, &self.palette, emoji, *count, mine_here)
                                 .clicked()
                             {
@@ -3370,6 +3567,18 @@ impl HiveApp {
                                 }
                             });
                     });
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("📎").size(15.0))
+                                .frame(false)
+                                .min_size(egui::vec2(26.0, 26.0)),
+                        )
+                        .on_hover_text("attach a file")
+                        .clicked()
+                    {
+                        self.attach_file();
+                    }
 
                     if ui
                         .add_enabled(

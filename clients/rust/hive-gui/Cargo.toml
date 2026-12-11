@@ -30,3 +30,5 @@ serde = { workspace = true }
 # working: reading the clipboard directly is one small dependency and removes a
 # whole class of "Ctrl+V does nothing" reports.
 arboard = "3"
+# Native file picker: one small crate that uses the platform dialog (Win32,\r\n# AppKit on macOS, GTK on Linux) instead of us growing one crate per OS.
+rfd = "0.15"
