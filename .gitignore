@@ -25,3 +25,5 @@ Thumbs.db
 .scratch/
 *.local
 .env
+.snapshot/
+hive-lite-private.bundle
