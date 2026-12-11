@@ -578,6 +578,61 @@ async fn main() -> anyhow::Result<()> {
             );
         }
 
+        "peek" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "peek");
+            let room = args
+                .get(2)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("peek needs a room id"))?;
+            let from: i64 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("peek needs a first row id"))?;
+            let to: i64 = args
+                .get(4)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("peek needs a last row id"))?;
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+
+            let rows: Vec<hive_core::model::Row> = rest
+                .recent(&room, 400)
+                .await?
+                .into_iter()
+                .filter(|row| row.id >= from && row.id <= to)
+                .collect();
+            if rows.is_empty() {
+                println!("no rows in {from}..={to} for that room");
+            }
+
+            for row in &rows {
+                match state.open(&room, row) {
+                    Ok(event) => {
+                        let kind = event.get("k").and_then(|k| k.as_str()).unwrap_or("-");
+                        let keys: Vec<&str> = event
+                            .as_object()
+                            .map(|o| o.keys().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        println!(
+                            "#{}  kind={kind}  iv={}  fields={}  {}",
+                            row.id,
+                            &row.iv[..row.iv.len().min(10)],
+                            keys.join(","),
+                            serde_json::to_string(&event)
+                                .unwrap_or_default()
+                                .chars()
+                                .take(220)
+                                .collect::<String>()
+                        );
+                    }
+                    Err(e) => println!("#{}  unreadable: {e}", row.id),
+                }
+            }
+        }
+
         "say" => {
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "say");
@@ -857,14 +912,16 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
 
-            // Resolve the channel: an explicit id, or whatever the settings log
-            // says exists.
+            // Resolve the channel: an id or a name, or whatever the settings log says.
             let channel: Channel = match args.get(2).filter(|s| !s.is_empty()) {
-                Some(id) => Channel {
-                    id: id.clone(),
-                    name: id.clone(),
-                    room: state.secret.room_for(id),
-                },
+                Some(selector) => channel_for(&rest, &state, selector).await.unwrap_or_else(|_| {
+                    // Not in the settings log: treat it as a raw channel id.
+                    Channel {
+                        id: selector.clone(),
+                        name: selector.clone(),
+                        room: state.secret.room_for(selector),
+                    }
+                }),
                 None => {
                     let meta_rows = rest.oldest(state.secret.meta_room(), 500).await?;
                     settings::channels_from_log_with(&state.secret, &meta_rows, |row| {

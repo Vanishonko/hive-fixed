@@ -1,15 +1,19 @@
-    /// One message: time, author and body on one line, reactions beneath.
+    /// One message. Returns the x where its text starts, so a grouped follow-up
+    /// lines up under it.
     fn message_row(
         &self,
         ui: &mut egui::Ui,
         m: &Shown,
         mine: bool,
+        grouped: bool,
+        indent: f32,
         actions: &mut Vec<UiAction>,
-    ) {
+    ) -> f32 {
         let blocks = hive_core::format::parse(&m.text);
+        let mut text_start = indent;
 
-        ui.horizontal_top(|ui| {
-            ui.add_space(16.0);
+        let row = ui.horizontal_top(|ui| {
+            ui.add_space(if grouped { indent } else { 16.0 });
 
             let column = ui.vertical(|ui| {
                 if let Some(target) = m.reply_to {
@@ -26,36 +30,40 @@
                     // One even gap between every part of the line.
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    ui.label(
-                        RichText::new(&m.when)
-                            .size(11.0)
-                            .monospace()
-                            .color(self.palette.muted),
-                    )
-                    .on_hover_text(format!("message #{}", m.id));
-
-                    ui.label(
-                        RichText::new(if mine {
-                            "you".to_string()
-                        } else {
-                            short(&m.uid, 8)
-                        })
-                        .size(13.5)
-                        .strong()
-                        .color(if mine {
-                            self.palette.accent
-                        } else {
-                            self.palette.link
-                        }),
-                    );
-
-                    if m.edited {
+                    if !grouped {
                         ui.label(
-                            RichText::new("(edited)")
+                            RichText::new(&m.when)
                                 .size(11.0)
+                                .monospace()
                                 .color(self.palette.muted),
+                        )
+                        .on_hover_text(format!("message #{}", m.id));
+
+                        ui.label(
+                            RichText::new(if mine {
+                                "you".to_string()
+                            } else {
+                                short(&m.uid, 8)
+                            })
+                            .size(13.5)
+                            .strong()
+                            .color(if mine {
+                                self.palette.accent
+                            } else {
+                                self.palette.link
+                            }),
                         );
+
+                        if m.edited {
+                            ui.label(
+                                RichText::new("(edited)")
+                                    .size(11.0)
+                                    .color(self.palette.muted),
+                            );
+                        }
                     }
+
+                    text_start = ui.cursor().min.x;
 
                     if !m.trusted {
                         ui.label(
@@ -122,6 +130,10 @@
             }
         });
 
-        ui.add_space(7.0);
+        // A grouped line sits closer to the one above it than a new speaker does.
+        ui.add_space(if grouped { 3.0 } else { 7.0 });
+
+        let _ = row;
+        text_start
     }
 

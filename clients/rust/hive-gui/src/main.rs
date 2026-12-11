@@ -131,6 +131,8 @@ fn main() -> eframe::Result<()> {
 struct Shown {
     id: i64,
     when: String,
+    /// When the row was created, for grouping decisions.
+    at_ms: i64,
     uid: String,
     text: String,
     /// False when decryption or verification failed. Shown, not hidden.
@@ -149,6 +151,7 @@ impl Shown {
         Self {
             id: message.id,
             when: message.at.format("%H:%M:%S").to_string(),
+            at_ms: message.at.timestamp_millis(),
             uid: message.uid.clone(),
             text: message.text.clone(),
             trusted: true,
@@ -244,6 +247,8 @@ struct HiveApp {
     account_pass: String,
     account_name: Option<String>,
     recovery_code: Option<String>,
+    /// Keep the session token on disk, so the next launch is signed in.
+    remember_me: bool,
     /// Servers this device knows, so they can be reopened without a secret.
     known: Vec<hive_core::account_store::ServerEntry>,
 
@@ -328,6 +333,7 @@ impl HiveApp {
             account_pass: String::new(),
             account_name: None,
             recovery_code: None,
+            remember_me: true,
             known: load_known_servers(),
             secret: None,
             server: None,
@@ -509,6 +515,9 @@ impl HiveApp {
         }
 
         self.busy = true;
+        self.error = None;
+        self.status = Some("signing in…".into());
+        let remember = self.remember_me;
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let config = self.config.clone();
@@ -600,13 +609,12 @@ impl HiveApp {
                     None => identity_store::load_or_create(&identity_store::default_path()),
                 };
 
-                // Put the identity in the vault the first time, so another machine can
-                // restore it instead of starting as a stranger.
-                if stored.is_none() {
-                    account_store::save_identity(&rest, &session.token, &vault_key, &identity)
-                        .await
-                        .map_err(|e| step("saving the identity to the vault", e))?;
-                }
+                // Deliberately NOT uploading this device's identity when the account has
+                // none. Doing so would put a different key in the vault, and the user's
+                // browser — which may be holding its own identity it simply has not
+                // synced yet — would adopt ours on its next boot, changing their uid and
+                // orphaning every key wrapped to the old one. Only account creation may
+                // put an identity in a vault.
 
                 // The server list is the other half of "signing in": without it the
                 // account opens and looks empty.
@@ -620,7 +628,11 @@ impl HiveApp {
                 }
 
                 identity_store::save(&identity_store::default_path(), &identity).ok();
-                let _ = identity_store::save_session(&session.token);
+                if remember {
+                    let _ = identity_store::save_session(&session.token);
+                } else {
+                    identity_store::clear_session();
+                }
 
                 Ok::<_, hive_core::Error>((session.username, identity, servers, recovery))
             }
@@ -651,6 +663,9 @@ impl HiveApp {
         }
 
         self.busy = true;
+        self.error = None;
+        self.status = Some("creating the account…".into());
+        let remember = self.remember_me;
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let config = self.config.clone();
@@ -671,7 +686,11 @@ impl HiveApp {
 
                 let identity = identity_store::load_or_create(&identity_store::default_path());
                 account_store::save_identity(&rest, &session.token, &vault_key, &identity).await?;
-                let _ = identity_store::save_session(&session.token);
+                if remember {
+                    let _ = identity_store::save_session(&session.token);
+                } else {
+                    identity_store::clear_session();
+                }
 
                 Ok::<_, hive_core::Error>((session.username, identity, code))
             }
@@ -1159,6 +1178,7 @@ fn untrusted(row: &Row, why: String) -> Shown {
     Shown {
         id: row.id,
         when: row.created_at.format("%H:%M:%S").to_string(),
+        at_ms: row.created_at.timestamp_millis(),
         uid: "????????".into(),
         text: "(cannot read this row)".into(),
         trusted: false,
@@ -1473,6 +1493,20 @@ impl eframe::App for HiveApp {
                     log,
                     keyed,
                 } => {
+                    // A secret that opens nothing is not a server screen: say so and
+                    // stay on the landing page rather than showing an empty shell.
+                    if channels.is_empty() {
+                        self.busy = false;
+                        self.realtime = None;
+                        self.error = Some(
+                            "that secret opened a server, but it has no readable settings log. \
+                             The link may be wrong or from a different server."
+                                .into(),
+                        );
+                        self.status = Some("could not open".into());
+                        self.go_landing();
+                        continue;
+                    }
                     let server_ids = vec![
                         state.secret.keys.pid.clone(),
                         state.secret.id().to_string(),
@@ -1527,27 +1561,36 @@ impl eframe::App for HiveApp {
                     servers,
                     recovery,
                 } => {
+                    self.busy = false;
                     self.identity = identity;
                     self.account_name = Some(username.clone());
                     self.recovery_code = recovery;
                     self.account_pass.clear();
 
                     let added = self.merge_known(servers);
+                    self.error = None;
+
+                    // Sign-in has to land somewhere: open the first known server, or
+                    // explain that the account has none yet. Staying on the form is
+                    // what made a successful sign-in look like nothing happened.
+                    let first = self.known.first().cloned();
+
                     self.status = Some(format!(
-                        "signed in as {username} · {} server(s){}",
-                        self.known.len(),
+                        "signed in as {username}{}",
                         if added > 0 {
-                            format!(" ({added} new)")
+                            format!(" · {added} new server(s)")
                         } else {
                             String::new()
                         }
                     ));
-                    self.error = None;
 
-                    // The uid just changed, so anything already open was seen under
-                    // the old identity: reload rather than show a half-truth.
-                    if self.secret.is_some() {
-                        self.load_server();
+                    match first {
+                        Some(server) => self.open_known(server.secret),
+                        None => {
+                            self.landing_tab = LandingTab::Server;
+                            self.status =
+                                Some(format!("signed in as {username} · no servers yet"));
+                        }
                     }
                 }
                 Msg::Joined(secret) => {
@@ -1578,6 +1621,7 @@ impl eframe::App for HiveApp {
                     self.status = Some(format!("signed in as {username}"));
                 }
                 Msg::Failed(e) => {
+                    self.busy = false;
                     self.error = Some(e);
                     self.status = Some("error".into());
                 }
@@ -1724,12 +1768,18 @@ impl HiveApp {
                         ui.horizontal_top(|ui| {
                             ui.add_space(((width - content) / 2.0).max(0.0));
 
+                            // Heights follow the window: a fixed card height clips its
+                            // content on a short window, which is exactly the
+                            // "content below the border" bug.
+                            let window_h = ui.ctx().content_rect().height();
+                            let column_h = (window_h - 150.0).clamp(320.0, 560.0);
+
                             let brand_w = 290.0;
                             let card_w = (content - brand_w - 32.0).clamp(320.0, 560.0);
 
                             // ---- brand ----
                             ui.allocate_ui_with_layout(
-                                egui::vec2(brand_w, 440.0),
+                                egui::vec2(brand_w, column_h),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.label(
@@ -1772,7 +1822,7 @@ impl HiveApp {
 
                             // ---- card ----
                             ui.allocate_ui_with_layout(
-                                egui::vec2(card_w, 440.0),
+                                egui::vec2(card_w, column_h),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     egui::Frame::NONE
@@ -1782,16 +1832,29 @@ impl HiveApp {
                                         .inner_margin(egui::Margin::same(24))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.set_min_height(380.0);
+                                            ui.set_min_height(column_h - 48.0);
 
                                             self.landing_tabs(ui);
                                             ui.add_space(20.0);
 
-                                            match self.landing_tab {
-                                                LandingTab::SignIn => self.landing_sign_in(ui),
-                                                LandingTab::Create => self.landing_create(ui),
-                                                LandingTab::Server => self.landing_server(ui),
-                                            }
+                                            // Tabs differ in height; scroll inside the card
+                                            // instead of letting content overflow it.
+                                            egui::ScrollArea::vertical()
+                                                .max_height(column_h - 130.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    match self.landing_tab {
+                                                        LandingTab::SignIn => {
+                                                            self.landing_sign_in(ui)
+                                                        }
+                                                        LandingTab::Create => {
+                                                            self.landing_create(ui)
+                                                        }
+                                                        LandingTab::Server => {
+                                                            self.landing_server(ui)
+                                                        }
+                                                    }
+                                                });
                                         });
                                 },
                             );
@@ -1830,6 +1893,13 @@ impl HiveApp {
                             ui.add_space(12.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(RichText::new(e).color(self.palette.danger));
+                            });
+                        } else if let Some(status) = self.status.clone() {
+                            ui.add_space(12.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(status).size(12.5).color(self.palette.good),
+                                );
                             });
                         }
 
@@ -1877,16 +1947,46 @@ impl HiveApp {
         ui.add_space(14.0);
 
         label_small(ui, &self.palette, "PASSWORD");
-        ui.add(
+        let password_field = ui.add(
             egui::TextEdit::singleline(&mut self.account_pass)
                 .password(true)
                 .hint_text("your password")
                 .desired_width(f32::INFINITY),
         );
-        ui.add_space(20.0);
 
-        if primary(ui, &self.palette, "Sign in").clicked() {
+        // Enter submits, like every sign-in form ever.
+        if password_field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.sign_in();
+        }
+        ui.add_space(14.0);
+
+        ui.checkbox(
+            &mut self.remember_me,
+            RichText::new("Remember me on this device").size(12.5),
+        );
+
+        ui.add_space(12.0);
+
+        // Feedback: the button says what is happening, and cannot be pressed twice.
+        let label = if self.busy { "Signing in…" } else { "Sign in" };
+        let response = ui
+            .add_enabled_ui(!self.busy, |ui| primary(ui, &self.palette, label))
+            .inner;
+
+        if response.clicked() {
+            self.sign_in();
+        }
+
+        if self.busy {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("deriving the key (600k rounds), then opening the vault")
+                        .size(11.5)
+                        .color(self.palette.muted),
+                );
+            });
         }
 
         ui.add_space(14.0);
@@ -1916,16 +2016,48 @@ impl HiveApp {
         ui.add_space(14.0);
 
         label_small(ui, &self.palette, "PASSWORD");
-        ui.add(
+        let password_field = ui.add(
             egui::TextEdit::singleline(&mut self.account_pass)
                 .password(true)
                 .hint_text("at least 8 characters")
                 .desired_width(f32::INFINITY),
         );
-        ui.add_space(20.0);
 
-        if primary(ui, &self.palette, "Create account").clicked() {
+        if password_field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.sign_up();
+        }
+        ui.add_space(14.0);
+
+        ui.checkbox(
+            &mut self.remember_me,
+            RichText::new("Remember me on this device").size(12.5),
+        );
+
+        ui.add_space(12.0);
+
+        let label = if self.busy {
+            "Creating…"
+        } else {
+            "Create account"
+        };
+        let response = ui
+            .add_enabled_ui(!self.busy, |ui| primary(ui, &self.palette, label))
+            .inner;
+
+        if response.clicked() {
+            self.sign_up();
+        }
+
+        if self.busy {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("deriving the key and sealing the vault")
+                        .size(11.5)
+                        .color(self.palette.muted),
+                );
+            });
         }
 
         ui.add_space(14.0);
@@ -2355,9 +2487,25 @@ impl HiveApp {
                     .show(ui, |ui| {
                         ui.add_space(6.0);
 
+                        let mut indent = 16.0f32;
+                        let mut previous: Option<&Shown> = None;
+
                         for m in &self.messages {
                             let mine = m.uid == self.identity.uid();
-                            self.message_row(ui, m, mine, &mut actions);
+
+                            // Group with the message above when it is the same person,
+                            // within five minutes, and not a reply: a conversation stops
+                            // repeating the same name and time down the page.
+                            let grouped = previous.is_some_and(|p| {
+                                p.uid == m.uid
+                                    && p.trusted
+                                    && m.trusted
+                                    && m.reply_to.is_none()
+                                    && m.at_ms.saturating_sub(p.at_ms) < 5 * 60 * 1000
+                            });
+
+                            indent = self.message_row(ui, m, mine, grouped, indent, &mut actions);
+                            previous = Some(m);
                         }
 
                         if self.messages.is_empty() {
@@ -2401,17 +2549,22 @@ impl HiveApp {
 
     /// One message: time gutter, author and body on one line, hover actions.
     /// One message: time, author and body on one line, reactions beneath.
+    /// One message. Returns the x where its text starts, so a grouped follow-up
+    /// lines up under it.
     fn message_row(
         &self,
         ui: &mut egui::Ui,
         m: &Shown,
         mine: bool,
+        grouped: bool,
+        indent: f32,
         actions: &mut Vec<UiAction>,
-    ) {
+    ) -> f32 {
         let blocks = hive_core::format::parse(&m.text);
+        let mut text_start = indent;
 
-        ui.horizontal_top(|ui| {
-            ui.add_space(16.0);
+        let row = ui.horizontal_top(|ui| {
+            ui.add_space(if grouped { indent } else { 16.0 });
 
             let column = ui.vertical(|ui| {
                 if let Some(target) = m.reply_to {
@@ -2428,36 +2581,40 @@ impl HiveApp {
                     // One even gap between every part of the line.
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    ui.label(
-                        RichText::new(&m.when)
-                            .size(11.0)
-                            .monospace()
-                            .color(self.palette.muted),
-                    )
-                    .on_hover_text(format!("message #{}", m.id));
-
-                    ui.label(
-                        RichText::new(if mine {
-                            "you".to_string()
-                        } else {
-                            short(&m.uid, 8)
-                        })
-                        .size(13.5)
-                        .strong()
-                        .color(if mine {
-                            self.palette.accent
-                        } else {
-                            self.palette.link
-                        }),
-                    );
-
-                    if m.edited {
+                    if !grouped {
                         ui.label(
-                            RichText::new("(edited)")
+                            RichText::new(&m.when)
                                 .size(11.0)
+                                .monospace()
                                 .color(self.palette.muted),
+                        )
+                        .on_hover_text(format!("message #{}", m.id));
+
+                        ui.label(
+                            RichText::new(if mine {
+                                "you".to_string()
+                            } else {
+                                short(&m.uid, 8)
+                            })
+                            .size(13.5)
+                            .strong()
+                            .color(if mine {
+                                self.palette.accent
+                            } else {
+                                self.palette.link
+                            }),
                         );
+
+                        if m.edited {
+                            ui.label(
+                                RichText::new("(edited)")
+                                    .size(11.0)
+                                    .color(self.palette.muted),
+                            );
+                        }
                     }
+
+                    text_start = ui.cursor().min.x;
 
                     if !m.trusted {
                         ui.label(
@@ -2524,7 +2681,11 @@ impl HiveApp {
             }
         });
 
-        ui.add_space(7.0);
+        // A grouped line sits closer to the one above it than a new speaker does.
+        ui.add_space(if grouped { 3.0 } else { 7.0 });
+
+        let _ = row;
+        text_start
     }
 
     /// The composer bar at the bottom of the chat.
@@ -2668,6 +2829,8 @@ impl HiveApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .vscroll(true)
+            .max_height(ui.ctx().content_rect().height() - 120.0)
             .default_width(360.0)
             .show(&ctx, |ui| {
                 if known.is_empty() {
@@ -2736,6 +2899,8 @@ impl HiveApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .vscroll(true)
+            .max_height(ctx.content_rect().height() - 120.0)
             .default_width(440.0)
             .show(&ctx, |ui| {
                 label_small(ui, &self.palette, "SERVER NAME");
