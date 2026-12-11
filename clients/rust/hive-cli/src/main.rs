@@ -54,6 +54,12 @@ fn usage() -> ! {
 /// Only commands that talk to the network call this, so `bench` runs with no
 /// configuration at all — a benchmark that needs a database to start is not a
 /// benchmark.
+/// Where a started-but-unconfirmed key rotation is journaled.
+fn journal_path() -> std::path::PathBuf {
+    let mut path = identity_store::default_path();
+    path.set_file_name("pending-rotation.json");
+    path
+}
 fn api() -> anyhow::Result<Rest> {
     Ok(Rest::new(SupabaseConfig::from_env()?)?)
 }
@@ -583,6 +589,7 @@ async fn main() -> anyhow::Result<()> {
                 &state.ring,
                 &members,
                 &exclude,
+                Some(&journal_path()),
             )
             .await?;
 

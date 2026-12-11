@@ -28,6 +28,7 @@ pub mod format;
 pub mod identity;
 pub mod identity_store;
 pub mod invite;
+pub mod journal;
 pub mod keys;
 pub mod layer;
 pub mod model;

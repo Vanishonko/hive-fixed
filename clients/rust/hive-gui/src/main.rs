@@ -899,6 +899,7 @@ impl HiveApp {
                     &state.ring,
                     &members,
                     &exclude,
+                    Some(&pending_rotation_path()),
                 )
                 .await
             }
@@ -959,7 +960,19 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                let state = ServerState::load(&rest, secret, &identity).await?;
+                let mut state = ServerState::load(&rest, secret, &identity).await?;
+
+                // Finish a key change this device started but did not confirm, before
+                // anything reads the settings log: otherwise the server looks half-keyed
+                // and every post is refused.
+                let journal = pending_rotation_path();
+                if matches!(
+                    hive_core::protect::resume_pending(&rest, &state, &journal).await,
+                    Ok(Some(_))
+                ) {
+                    state = ServerState::load(&rest, state.secret.clone(), &identity).await?;
+                }
+
                 let meta = rest.oldest(state.secret.meta_room(), 500).await?;
 
                 let mut keyed = false;
@@ -1288,6 +1301,11 @@ fn short(s: &str, n: usize) -> String {
     } else {
         format!("{}…", &s[..n])
     }
+}
+
+/// Where a started-but-unconfirmed key rotation is journaled.
+fn pending_rotation_path() -> std::path::PathBuf {
+    identity_store::default_path().with_file_name("pending-rotation.json")
 }
 
 /// Remembered window state: which server and channel to reopen.
