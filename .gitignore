@@ -1,0 +1,27 @@
+# Read-only reference clone of the upstream project. Never committed:
+# it is here for reading only, and has its own .git.
+upstream-hive/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Build output
+dist/
+build/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local scratch
+.scratch/
+*.local
+.env
