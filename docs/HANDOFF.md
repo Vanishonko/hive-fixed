@@ -17,7 +17,7 @@ Binaries: `hivelite.exe` (GUI) and `hive.exe` (CLI), both native egui/Rust, no w
 
 ```bash
 cd clients/rust
-cargo test            # 166 tests
+cargo test            # 171 tests
 cargo build --release # target/release/hivelite and .../hive
 ```
 
@@ -48,8 +48,8 @@ last server and channel (`ui.json` beside the identity).
 | 3 | Unread badges + mentions | done |
 | 4 | Presence + typing | done, with one interop caveat below |
 | 5 | Files/attachments | done: core, CLI, GUI attach + save |
-| 6 | Moderation UI + roles | roles model done; **kick/ban UI not yet** |
-| 7 | Account management | not started |
+| 6 | Moderation: roles, kick/ban | done: roles model, moderation core, CLI, member panel, moderator delete |
+| 7 | Account management (sessions, password, recovery code) | not started |
 | 8 | Virtualization, avatars, polish | not started |
 | 9 | macOS support | code is portable; not yet built or documented on a Mac |
 
@@ -63,6 +63,16 @@ last server and channel (`ui.json` beside the identity).
   live row appeared in the GUI in place (header count incremented, no refetch).
 - Accounts: signup, then sign-in on a fresh device restored the same uid.
 - Attachments: 67-byte file uploaded sealed, downloaded, decrypted; SHA-256 matched.
+
+### Moderation (added after the freeze)
+
+`moderation.rs` implements kick/ban/unban: target rules (not yourself, not the owner,
+rank below the actor), the required bit, the governance row, and then a key rotation
+that excludes the member — journaled like any other rotation. CLI: `hive kick|ban|unban
+<secret> <uid> [reason]` with `--yes`. GUI: `👥` opens the member panel; the ⋯ menu
+appears only on members you may moderate. Five unit tests cover the rules. **Not
+verified with two live members** — that is the first thing to test when a backend is
+available.
 
 ### Not verified
 
@@ -143,4 +153,4 @@ log channels chankeys grant tail meta watch peek recent bench signup login`.
 - `docs/map/` are specifications we wrote; treat them as the source of truth for wire
   formats. Upstream PR #21 ("Reset server key repairs an unfinished key change") is
   already reflected in `protect.rs` and `keys.rs`.
-- Commit each unit of work; keep `cargo test` green (166 tests, some need no network).
+- Commit each unit of work; keep `cargo test` green (171 tests, some need no network).
