@@ -189,13 +189,28 @@ impl ServerState {
     }
 
     /// Sign and seal a message to send into a channel.
+    ///
+    /// `channel_is_keyed` is whether the caller has seen rows sealed with a
+    /// `c<v>:` channel key in this channel. If so and this device does not hold that
+    /// key, posting with the server key would produce a row the reference client
+    /// silently drops — so it is refused instead, with a reason the user can act on.
     pub fn seal_message(
         &self,
         identity: &Identity,
         channel: &crate::settings::Channel,
         text: &str,
         ts_ms: i64,
+        channel_is_keyed: bool,
     ) -> Result<SealedEvent> {
+        if channel_is_keyed && self.ring.channel_current(&channel.id).is_none() {
+            return Err(Error::Unsupported(format!(
+                "this channel has its own key and this device does not have it, so a message \
+                 from here would be invisible to everyone. A member has to send something in \
+                 #{} to hand the key out.",
+                channel.name
+            )));
+        }
+
         let mut obj = serde_json::Map::new();
         obj.insert("k".into(), serde_json::json!("msg"));
         obj.insert("t".into(), serde_json::json!(text));
@@ -265,8 +280,16 @@ impl ServerState {
     }
 }
 
-/// A server id that is used in the database: `pid` once registered, `id` before.
+/// Whether any of these rows is sealed with a channel key.
 ///
+/// A caller uses this to tell "this channel has its own key" from "everyone is
+/// using the server key", which decides whether posting is possible at all.
+pub fn channel_is_keyed(rows: &[Row]) -> bool {
+    rows.iter()
+        .any(|row| matches!(layer::parse(&row.iv), Layer::Channel { .. }))
+}
+
+/// A server id that is used in the database: `pid` once registered, `id` before.///
 /// Kept as a helper because mixing the two up produces rows nobody can find.
 pub fn db_server_id(secret: &ServerSecret, registered: bool) -> &str {
     if registered {
@@ -374,7 +397,7 @@ mod tests {
             name: "general".into(),
             room: "room".into(),
         };
-        let sealed = s.seal_message(&me, &channel, "hello", 1).unwrap();
+        let sealed = s.seal_message(&me, &channel, "hello", 1, false).unwrap();
         assert!(sealed.iv.starts_with("e2:"), "iv was {}", sealed.iv);
     }
 
@@ -394,7 +417,7 @@ mod tests {
             room: "room".into(),
         };
 
-        let sealed = s.seal_message(&me, &channel, "hello", 1).unwrap();
+        let sealed = s.seal_message(&me, &channel, "hello", 1, false).unwrap();
         assert!(sealed.iv.starts_with("c1:"), "iv was {}", sealed.iv);
     }
 
@@ -407,7 +430,7 @@ mod tests {
             name: "general".into(),
             room: "room".into(),
         };
-        let sealed = s.seal_message(&me, &channel, "hello", 1).unwrap();
+        let sealed = s.seal_message(&me, &channel, "hello", 1, false).unwrap();
         assert!(!sealed.iv.contains(':'), "iv was {}", sealed.iv);
     }
 
@@ -421,9 +444,28 @@ mod tests {
             room: "room".into(),
         };
         let err = s
-            .seal_message(&me, &channel, "hello", 1)
+            .seal_message(&me, &channel, "hello", 1, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("version 5"), "message was: {err}");
+    }
+
+    #[test]
+    fn a_keyed_channel_without_its_key_refuses_to_post() {
+        // Posting with the server key into a keyed channel produces a row the
+        // reference client silently drops, so it must fail loudly instead.
+        let s = state(true, 0, &[]);
+        let me = Identity::generate();
+        let channel = crate::settings::Channel {
+            id: "chan".into(),
+            name: "general".into(),
+            room: "room".into(),
+        };
+
+        let err = s
+            .seal_message(&me, &channel, "hello", 1, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("own key"), "message was: {err}");
     }
 }

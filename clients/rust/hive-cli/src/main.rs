@@ -259,11 +259,15 @@ async fn main() -> anyhow::Result<()> {
             .next()
             .ok_or_else(|| anyhow::anyhow!("no channels in the settings log"))?;
 
+            let recent = rest.recent(&channel.room, 20).await?;
+            let keyed = hive_core::session::channel_is_keyed(&recent);
+
             let sealed = state.seal_message(
                 &identity,
                 &channel,
                 text.trim(),
                 chrono::Utc::now().timestamp_millis(),
+                keyed,
             )?;
 
             let row = state.post(&rest, &channel.room, &sealed).await?;

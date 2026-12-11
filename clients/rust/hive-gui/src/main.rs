@@ -76,8 +76,12 @@ enum Msg {
         name: Option<String>,
         channels: Vec<Channel>,
         messages: Vec<Shown>,
+        keyed: bool,
     },
-    Rows(Vec<Shown>),
+    Rows {
+        rows: Vec<Shown>,
+        keyed: bool,
+    },
     Posted,
     /// The lobby let us in: a server secret came back from a member.
     Joined(ServerSecret),
@@ -116,6 +120,9 @@ struct HiveApp {
     server_name: Option<String>,
     channels: Vec<Channel>,
     current: Option<Channel>,
+    /// Whether the open channel's rows are sealed with a channel key. Posting is
+    /// only possible when this device holds that key.
+    current_keyed: bool,
     messages: Vec<Shown>,
     invite: Option<String>,
 
@@ -157,6 +164,7 @@ impl HiveApp {
             server_name: None,
             channels: Vec::new(),
             current: None,
+            current_keyed: false,
             messages: Vec::new(),
             invite: None,
             settings_open: false,
@@ -322,11 +330,10 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-
-                // Load the key ring and ask the database whether this server is
-                // protected, then replay the log with the keys that actually open it.
                 let state = ServerState::load(&rest, secret, &identity).await?;
                 let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+
+                let mut keyed = false;
 
                 let channels = channels_from_log_with(&state.secret, &meta, |row| {
                     state.open(state.secret.meta_room(), row)
@@ -336,21 +343,23 @@ impl HiveApp {
                 let messages = match channels.first() {
                     Some(c) => {
                         let rows = rest.recent(&c.room, 60).await?;
+                        keyed = hive_core::session::channel_is_keyed(&rows);
                         rows.into_iter().map(|row| show(&state, c, row)).collect()
                     }
                     None => Vec::new(),
                 };
 
-                Ok::<_, hive_core::Error>((state, name, channels, messages))
+                Ok::<_, hive_core::Error>((state, name, channels, messages, keyed))
             }
             .await;
 
             let msg = match result {
-                Ok((state, name, channels, messages)) => Msg::Loaded {
+                Ok((state, name, channels, messages, keyed)) => Msg::Loaded {
                     state,
                     name,
                     channels,
                     messages,
+                    keyed,
                 },
                 Err(e) => Msg::Failed(e.to_string()),
             };
@@ -374,16 +383,18 @@ impl HiveApp {
             let result = async {
                 let rest = Rest::new(config)?;
                 let rows = rest.recent(&channel.room, 60).await?;
-                Ok::<_, hive_core::Error>(
+                let keyed = hive_core::session::channel_is_keyed(&rows);
+                Ok::<_, hive_core::Error>((
                     rows.into_iter()
                         .map(|row| show(&state, &channel, row))
                         .collect::<Vec<_>>(),
-                )
+                    keyed,
+                ))
             }
             .await;
 
             let msg = match result {
-                Ok(rows) => Msg::Rows(rows),
+                Ok((rows, keyed)) => Msg::Rows { rows, keyed },
                 Err(e) => Msg::Failed(e.to_string()),
             };
             let _ = tx.send(msg);
@@ -395,6 +406,7 @@ impl HiveApp {
         let (Some(state), Some(channel)) = (self.server.clone(), self.current.clone()) else {
             return;
         };
+        let keyed = self.current_keyed;
         let text = self.draft.trim().to_string();
         if text.is_empty() {
             return;
@@ -419,6 +431,7 @@ impl HiveApp {
                     &channel,
                     &text,
                     chrono::Utc::now().timestamp_millis(),
+                    keyed,
                 )?;
                 state.post(&rest, &channel.room, &sealed).await?;
                 Ok::<_, hive_core::Error>(())
@@ -631,6 +644,7 @@ impl eframe::App for HiveApp {
                     name,
                     channels,
                     messages,
+                    keyed,
                 } => {
                     self.server = Some(state);
                     self.server_name = name.or(self.server_name.take());
@@ -638,6 +652,7 @@ impl eframe::App for HiveApp {
                     self.current = channels.first().cloned();
                     self.channels = channels;
                     self.messages = messages;
+                    self.current_keyed = keyed;
                     self.status = Some("connected".into());
                     self.error = None;
                 }
@@ -647,7 +662,8 @@ impl eframe::App for HiveApp {
                     self.status = Some("joined".into());
                     self.load_server();
                 }
-                Msg::Rows(rows) => {
+                Msg::Rows { rows, keyed } => {
+                    self.current_keyed = keyed;
                     let bad = rows.iter().filter(|m| !m.trusted).count();
                     self.status = Some(format!(
                         "{} message(s){}",
