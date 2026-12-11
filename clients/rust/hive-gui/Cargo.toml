@@ -25,6 +25,7 @@ raw-window-handle = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
 # A "Paste" button, so pasting never depends on the platform clipboard events
 # working: reading the clipboard directly is one small dependency and removes a
 # whole class of "Ctrl+V does nothing" reports.

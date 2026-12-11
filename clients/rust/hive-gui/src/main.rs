@@ -107,6 +107,12 @@ fn main() -> eframe::Result<()> {
         .or_else(|| std::env::var("HIVE_SECRET").ok())
         .filter(|s| !s.trim().is_empty());
 
+    // An app remembers where you were. If this device has opened a server before,
+    // launch into it instead of the form — being signed in should never look like
+    // being logged out.
+    let remembered = load_ui_state();
+    let autostart = autostart.or_else(|| remembered.last_server.clone());
+
     eframe::run_native(
         "Hive Lite",
         options,
@@ -290,6 +296,8 @@ struct HiveApp {
     theme_name: String,
     /// A server to open on the first frame (`--open <secret>` or `HIVE_SECRET`).
     autostart: Option<String>,
+    /// The server and channel to reopen next launch.
+    ui_state: UiState,
     /// A key operation waiting for the user to confirm it.
     confirm: Option<Confirm>,
     /// Whether we have tried to resume a saved session this run.
@@ -430,6 +438,7 @@ impl HiveApp {
             theme_name,
             resume_attempted: false,
             autostart,
+            ui_state: load_ui_state(),
             confirm: None,
             settings_open: false,
             rename_input: String::new(),
@@ -999,6 +1008,10 @@ impl HiveApp {
         self.messages.clear();
         self.busy = true;
 
+        // Remember the channel too, so relaunching returns to it.
+        self.ui_state.last_channel = Some(channel.name.clone());
+        save_ui_state(&self.ui_state);
+
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let config = self.config.clone();
@@ -1274,6 +1287,34 @@ fn short(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", &s[..n])
+    }
+}
+
+/// Remembered window state: which server and channel to reopen.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct UiState {
+    last_server: Option<String>,
+    last_channel: Option<String>,
+}
+
+fn ui_state_path() -> std::path::PathBuf {
+    identity_store::default_path().with_file_name("ui.json")
+}
+
+fn load_ui_state() -> UiState {
+    std::fs::read_to_string(ui_state_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_ui_state(state: &UiState) {
+    let path = ui_state_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = std::fs::write(path, json);
     }
 }
 
@@ -1603,6 +1644,27 @@ impl eframe::App for HiveApp {
                     self.status = Some("connected".into());
                     self.error = None;
 
+                    // Reopen the channel this device was last looking at.
+                    let remembered = self.ui_state.last_channel.clone();
+                    if let Some(name) = remembered {
+                        let target = self
+                            .channels
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(&name))
+                            .cloned();
+
+                        if let Some(channel) = target {
+                            let differs = self
+                                .current
+                                .as_ref()
+                                .map(|c| c.id != channel.id)
+                                .unwrap_or(true);
+                            if differs {
+                                self.select(channel);
+                            }
+                        }
+                    }
+
                     // A server that opened is a server worth reopening later.
                     if let Some(secret) = self.secret.clone() {
                         let name = self
@@ -1610,6 +1672,9 @@ impl eframe::App for HiveApp {
                             .clone()
                             .unwrap_or_else(|| "server".to_string());
                         self.remember_server(&name, &secret.fragment());
+
+                        self.ui_state.last_server = Some(secret.fragment());
+                        save_ui_state(&self.ui_state);
                     }
 
                     // Live updates: one websocket per open server.
@@ -2301,6 +2366,11 @@ impl HiveApp {
         let painter = ui.painter();
         let center = rect.center();
 
+        // Hover eases the bubble smaller, the way a pressed circle reads.
+        let t = ui
+            .ctx()
+            .animate_bool(egui::Id::new(("rail", label)), hovered);
+
         let fill = if active {
             self.palette.accent
         } else if hovered {
@@ -2309,7 +2379,7 @@ impl HiveApp {
             self.palette.bg3.gamma_multiply(0.7)
         };
 
-        painter.circle_filled(center, 22.0, fill);
+        painter.circle_filled(center, 22.0 - 1.5 * t, fill);
 
         let text_color = if active {
             self.palette.on_accent
@@ -2446,13 +2516,25 @@ impl HiveApp {
                     let painter = ui.painter();
                     let inner = rect.shrink2(egui::vec2(8.0, 3.0));
 
+                    // Animated hover: a fill that eases in rather than snapping,
+                    // which is most of what makes a list feel alive.
+                    let t = ui
+                        .ctx()
+                        .animate_bool(egui::Id::new(("channel", channel.id.as_str())), hovered);
+
                     if selected {
                         painter.rect_filled(inner, 6.0, self.palette.bg3);
-                    } else if hovered {
+                    } else if t > 0.0 {
+                        let base = self.palette.bg3;
                         painter.rect_filled(
                             inner,
                             6.0,
-                            self.palette.bg3.gamma_multiply(0.6),
+                            egui::Color32::from_rgba_unmultiplied(
+                                base.r(),
+                                base.g(),
+                                base.b(),
+                                (t * 150.0) as u8,
+                            ),
                         );
                     }
 
@@ -2766,7 +2848,7 @@ impl HiveApp {
         });
 
         // A grouped line sits closer to the one above it than a new speaker does.
-        ui.add_space(if grouped { 3.0 } else { 7.0 });
+        ui.add_space(if grouped { 2.0 } else { 6.0 });
 
         let _ = row;
         text_start

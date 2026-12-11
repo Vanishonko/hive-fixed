@@ -1336,6 +1336,7 @@ dependencies = [
  "egui",
  "hive-core",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "tokio",
 ]
