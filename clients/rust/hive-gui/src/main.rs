@@ -21,6 +21,21 @@ use hive_core::rest::Rest;
 use hive_core::settings::{channels_from_log, Channel};
 
 fn main() -> eframe::Result<()> {
+    // `--selftest` runs this binary's own data path headlessly: open a server,
+    // replay its settings log, decrypt and verify its messages, and print what the
+    // window would show. It exists because the UI and its network work cannot be
+    // observed on a machine with no interactive desktop — and because a "it
+    // launches" claim is not the same as "it reads the server".
+    if std::env::args().any(|a| a == "--selftest") {
+        match selftest() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("selftest failed: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 720.0])
@@ -533,8 +548,63 @@ impl eframe::App for HiveApp {
     }
 }
 
-fn short(s: &str, n: usize) -> String {
-    if s.len() <= n {
+/// The GUI's data path, without a window.
+///
+/// Uses the same functions the window calls: `channels_from_log`, `read_server_name`
+/// and `show`.
+fn selftest() -> Result<(), Box<dyn std::error::Error>> {
+    let secret = std::env::var("HIVE_SELFTEST_SECRET")
+        .map_err(|_| "set HIVE_SELFTEST_SECRET to the server's #fragment")?;
+
+    let runtime = tokio::runtime::Runtime::new()?;
+
+    runtime.block_on(async {
+        let server = ServerSecret::from_fragment(&secret)?;
+        let rest = Rest::new(SupabaseConfig::from_env()?)?;
+
+        let meta = rest.oldest(server.meta_room(), 500).await?;
+        let name = read_server_name(&server, &meta).unwrap_or_else(|| "(unnamed)".to_string());
+        let channels = channels_from_log(&server, &meta)?;
+
+        println!("server   {name}");
+        println!("id       {}", server.id());
+        println!("channels {}", channels.len());
+
+        let mut total = 0;
+        let mut bad = 0;
+
+        for channel in &channels {
+            let rows = rest.recent(&channel.room, 20).await?;
+            println!("\n#{0}  ({1} rows)", channel.name, rows.len());
+
+            for row in rows.iter().rev() {
+                let message = show(&server, server.id(), &channel.room, row.clone());
+                total += 1;
+                if !message.trusted {
+                    bad += 1;
+                }
+                println!(
+                    "  {}  {:<8}  {:<4} {}",
+                    message.when,
+                    message.uid,
+                    if message.trusted { "ok" } else { "BAD" },
+                    message.text
+                );
+                if !message.trusted {
+                    println!("      ⚠ {}", message.why);
+                }
+            }
+        }
+
+        println!("\n{total} message(s), {bad} untrusted");
+        if bad > 0 {
+            return Err("at least one message did not verify".into());
+        }
+        Ok(())
+    })
+}
+
+fn short(s: &str, n: usize) -> String {    if s.len() <= n {
         s.to_string()
     } else {
         format!("{}…", &s[..n])

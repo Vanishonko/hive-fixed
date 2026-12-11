@@ -101,6 +101,20 @@ cargo run -p hive-gui
 `hive-gui` opens with a secret box on the left: paste a server's `#fragment`,
 and it shows that channel's messages, verifying every one.
 
+It can also prove its own data path without a window:
+
+```bash
+HIVE_SELFTEST_SECRET=<fragment> cargo run -p hive-gui --release -- --selftest
+# server   Rust test server
+# channels 1
+# #general  (1 rows)
+#   12:06:39  Z8b9P-CbbZJSRr1tC9RwXz  ok   does the settings log work?
+# 1 message(s), 0 untrusted
+```
+
+That runs the same `channels_from_log`, `read_server_name` and `show` functions
+the window calls, which is how it is verified on a machine with no desktop.
+
 The web client needs no build step:
 
 ```bash
