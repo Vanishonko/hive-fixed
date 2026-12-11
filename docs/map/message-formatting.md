@@ -34,10 +34,10 @@ reference is a set of hand-rolled JavaScript regexes. Compatibility means reprod
 3. **Block grammar is line-prefix based and checked in this order**: greentext `>` (only when the
    message's greentext view is on) → quote `>` → subtext `-# ` → heading `#{1,3} ` → list item
    (`-`/`*`/`N.`/`N)`) → paragraph (`app.js:10801-10832`).
-4. **Code fences are a naive split on three backticks, anywhere in the text** (`text.split("```")`).
-   Even indexes are text, odd indexes between fences are code blocks; an **unclosed fence is rendered
-   literally** (`app.js:11024-11033`). There is no fence-length concept: a run of four backticks is not a
-   fence.
+4. **Code fences are a naive split on three backticks, anywhere in the text** (a JS `text.split` with a
+   three-backtick string literal). Even indexes are text, odd indexes between fences are code blocks; an
+   **unclosed fence is rendered literally** (`app.js:11024-11033`). There is no fence-length concept: a
+   run of four backticks is not a fence.
 5. **Syntax highlighting is 23 hand-built languages** (`rust js ts py c cpp java kotlin cs go swift php
    rb lua sh ps sql json yaml toml css html diff`) plus aliases, one dynamically-built regex per
    language, a per-language keyword/type/literal word set, and a heuristic `hlGuess` when the fence
@@ -113,6 +113,13 @@ const gtOf = (m) => prefs.chat.gtView === "green" || (prefs.chat.gtView === "sen
   (`app.js:18852-18856`, `18069`).
 - `o.box`/`o.me` are used by `>>12345` links and the `(You)` suffix (`app.js:18074-18081`).
 - Thread messages use the same `appendMessage` (`app.js:13723-13730`), so rendering is identical.
+- A message whose `t` is empty/whitespace and has no files or view-once attachments is dropped on arrival
+  (`app.js:9312`); a files-only message gets no `.text` container unless it is edited or pinned
+  (`app.js:11153`).
+- The composer's formatting preview ("mdPreview") calls the same `fillText` pipeline on
+  `cbOut(typing text)` with `{gt: prefs.chat.gt, md: prefs.chat.md}`, so preview and log cannot drift
+  (`app.js:20414-20441`). If a Rust client builds a composer preview, reuse `parse_message` on the
+  transformed text.
 
 ### 1.2 Composer pipeline (one send)
 
@@ -721,7 +728,7 @@ const cmd = m && slashFind(m[1], k);
 | `/important` | `<message>` | notifies everyone, even if muted (`keep: true`; `IMPORTANT_RE`) | `REST("message")` required |
 | `/disappear` | `<5m\|1h\|8h\|1d\|7d> <message>` | per-message timer (`keep: true`; `disappearCmd`) | `time` strict options + `chk: disWhy`; `message` rest required |
 | `/later` | `<when> <message>` | scheduled send (`keep: true`; `laterCmd`) | `when` options + `chk: laterWhy`; `message` rest required |
-| `/rolepicker` | `[group]` | posts a role-picker card (`run`) | `group` rest optional, `chk: rpGroupWhy`; listed only when role picker isn't already posted (`pre`/`show`) |
+| `/rolepicker` | `[group]` | posts a role-picker card (`run`) | `group` rest optional, `chk: rpGroupWhy`; listed only when usable (`show: () => !rpPre()`: secured server, Manage roles, some self-assignable roles; `pre` shows why not) |
 | `/warn` | `<@member> [reason]` | warns a member (`run`) | `@member` required, `chk: warnMemberWhy`, dynamic `o` from `warnOpts()`; `show` = moderator |
 | `/warnings` | `[@member]` | lists warnings (`run`) | optional member, `chk`; `show` |
 | `/unwarn` | `<@member> <number\|all>` | removes warnings (`run`) | member + `which` rest required; `show` |
@@ -772,8 +779,8 @@ Parser (`slashParse`, `app.js:20538-20562`):
   `LATER_USAGE`; `/later` with a time < 1 min / > 30 days → error; `/disappear` allows 60 s … 7 days
   (`parseDur` accepts `s|m|h|d|w` with words, min 60 s (demo 10 s), max `PER_MSG_MAX = 7 days`).
   These are `keep` commands because they need the payload (`exp`, `at`) and the reply/attachment state.
-- `@silent`/`@important` at the start are accepted too (`SILENT_RE`/`IMPORTANT_RE =
-  /^\s*[\/@]silent(\s+|$)/i`, `app.js:9415-9417`), stripped in `submitComposer`.
+- `@silent`/`@important` at the start are accepted too (`SILENT_RE = /^\s*[\/@]silent(\s+|$)/i`,
+  `IMPORTANT_RE = /^\s*[\/@]important(\s+|$)/i`, `app.js:9415-9417`), stripped in `submitComposer`.
 
 ### 12.4 Hints UI (what the list shows, `app.js:20601-20727`)
 
@@ -904,8 +911,8 @@ emoji replacement → custom-emoji token replacement (skip code blocks) → jumb
   delimiter, no escapes, no nesting, no newline inside tokens.
 - Do the URL domain checks with the `url` crate (`Url::parse`), then reproduce the label-host anti-phishing
   comparison with the reference regex; do not skip it.
-- Do the code-fence split as `split("```")` over the whole string (including odd/even + unclosed rule),
-  not line-based.
+- Do the code-fence split as a split on the three-backtick literal over the whole string (including
+  odd/even + unclosed rule), not line-based.
 - **Unicode emoji post-pass** needs grapheme segmentation (UAX #29) and the `Extended_Pictographic` /
   `Emoji_Component` / `Regional_Indicator` properties (use `unicode-segmentation` + `unicode-properties`,
   or ICU4X's segmenter/properties if already a dependency). Text-style rule: single codepoint < 0x2600.
@@ -944,9 +951,9 @@ composer; 15-18 are chrome/assist; 19-20 are the oracle and documentation.
 1. **S — Skeleton + options.** `FormatOptions`, `Message`, parse entry point; port `prefs.chat` gates
    (`md`, `jumbo`, `gt`, `gtView`) and `gtOf`/`msgFmt` exactly (defaults: md=true, jumbo=true, gtView=
    "sender", gt=false). Add golden tests for defaults.
-2. **S — Fence splitter.** `fillText` equivalent: split on `"```"`; odd parts not last = code; last odd
-   part re-prefixed with the fence marker as text. Tests: `a```b```c`, unclosed fence, four-backtick
-   runs, CRLF.
+2. **S — Fence splitter.** `fillText` equivalent: split on the three-backtick literal; odd parts not
+   last = code; last odd part re-prefixed with the fence marker as text. Tests: `a```b```c`, unclosed
+   fence, four-backtick runs, CRLF.
 3. **S — Code block.** Language-token regex `^([\w+#.-]{0,20})[ \t]*\r?\n`; strip one trailing newline;
    language table + alias table (23 + aliases, copy verbatim); unknown named language = no guess; guess
    only for empty lang via the `hlGuess` ordered heuristics.

@@ -13,13 +13,15 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use eframe::egui::{self, Color32, RichText};
 use hive_core::config::SupabaseConfig;
 use hive_core::crypto::ServerSecret;
-use hive_core::identity_store;
-use hive_core::event::{new_message, open_row, verify_event};
+use hive_core::event::verify_event;
 use hive_core::identity::Identity;
+use hive_core::identity_store;
+use hive_core::invite;
 use hive_core::model::Row;
 use hive_core::rest::Rest;
+use hive_core::session::ServerState;
 use hive_core::settings::{
-    channel_event, channels_from_log, make_channel, rename_server_event, server_name_event, Channel,
+    channel_event, channels_from_log_with, make_channel, server_name_event, Channel,
 };
 
 use theme::*;
@@ -70,12 +72,15 @@ struct Shown {
 enum Msg {
     /// A server finished loading: settings log replayed, first channel's messages read.
     Loaded {
+        state: ServerState,
         name: Option<String>,
         channels: Vec<Channel>,
         messages: Vec<Shown>,
     },
     Rows(Vec<Shown>),
     Posted,
+    /// The lobby let us in: a server secret came back from a member.
+    Joined(ServerSecret),
     /// A settings write landed; reload from the log.
     Wrote,
     Failed(String),
@@ -103,7 +108,11 @@ struct HiveApp {
     create_name: String,
 
     // server
-    server: Option<ServerSecret>,
+    // The secret is what create/join/paste gives us; the loaded state adds the key
+    // ring and the protected flag. Keeping both means a server can be re-loaded
+    // (after a settings write, or a rotation) without asking the user again.
+    secret: Option<ServerSecret>,
+    server: Option<ServerState>,
     server_name: Option<String>,
     channels: Vec<Channel>,
     current: Option<Channel>,
@@ -143,6 +152,7 @@ impl HiveApp {
             screen: Screen::Land,
             join_input: String::new(),
             create_name: String::new(),
+            secret: None,
             server: None,
             server_name: None,
             channels: Vec::new(),
@@ -180,7 +190,7 @@ impl HiveApp {
 
         self.invite = Some(server.fragment());
         self.server_name = Some(name.clone());
-        self.server = Some(server.clone());
+        self.secret = Some(server.clone());
         self.screen = Screen::Server;
         self.busy = true;
 
@@ -221,14 +231,34 @@ impl HiveApp {
         });
     }
 
-    /// Open a server from anything pasted: full link, `#secret`, or bare secret.
+    /// Open a server from anything pasted: a secret, or a protected invite link.
     fn open_link(&mut self) {
         self.error = None;
+        let input = self.join_input.trim().to_string();
 
-        match ServerSecret::from_link(&self.join_input) {
+        if input.is_empty() {
+            return;
+        }
+
+        // An `i.` fragment is an invite: someone in the server has to grant access,
+        // so this goes through the lobby instead of deriving a key.
+        let looks_like_invite = input
+            .rsplit('#')
+            .next()
+            .unwrap_or(&input)
+            .trim()
+            .starts_with("i.");
+
+        if looks_like_invite {
+            self.join_invite(input);
+            return;
+        }
+
+        match ServerSecret::from_link(&input) {
             Ok(server) => {
                 self.invite = Some(server.fragment());
-                self.server = Some(server);
+                self.secret = Some(server);
+                self.server = None;
                 self.screen = Screen::Server;
                 self.channels.clear();
                 self.current = None;
@@ -239,39 +269,85 @@ impl HiveApp {
         }
     }
 
+    /// Ask to join a protected server through its lobby, then load it.
+    fn join_invite(&mut self, link: String) {
+        self.screen = Screen::Server;
+        self.busy = true;
+        self.status = Some("asking to be let in…".into());
+        self.channels.clear();
+        self.current = None;
+        self.messages.clear();
+
+        let identity = self.identity.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+                // A member has to be online to answer, so wait a little rather than
+                // failing on the first empty poll.
+                invite::join(
+                    &rest,
+                    &identity,
+                    &link,
+                    "Hive Light",
+                    10,
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+            }
+            .await;
+
+            let msg = match result {
+                Ok(secret) => Msg::Joined(secret),
+                Err(e) => Msg::Failed(e.to_string()),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
     /// Replay the settings log and read the first channel.
     fn load_server(&mut self) {
-        let Some(server) = self.server.clone() else { return };
+        let Some(secret) = self.secret.clone() else { return };
         self.busy = true;
 
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let config = self.config.clone();
-        let server_id = server.id().to_string();
+        let identity = self.identity.clone();
 
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                let meta = rest.oldest(server.meta_room(), 500).await?;
-                let channels = channels_from_log(&server, &meta)?;
-                let name = read_server_name(&server, &meta);
+
+                // Load the key ring and ask the database whether this server is
+                // protected, then replay the log with the keys that actually open it.
+                let state = ServerState::load(&rest, secret, &identity).await?;
+                let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+
+                let channels = channels_from_log_with(&state.secret, &meta, |row| {
+                    state.open(state.secret.meta_room(), row)
+                })?;
+                let name = read_server_name(&state, &meta);
 
                 let messages = match channels.first() {
                     Some(c) => {
                         let rows = rest.recent(&c.room, 60).await?;
-                        rows.into_iter()
-                            .map(|row| show(&server, &server_id, &c.room, row))
-                            .collect()
+                        rows.into_iter().map(|row| show(&state, c, row)).collect()
                     }
                     None => Vec::new(),
                 };
 
-                Ok::<_, hive_core::Error>((name, channels, messages))
+                Ok::<_, hive_core::Error>((state, name, channels, messages))
             }
             .await;
 
             let msg = match result {
-                Ok((name, channels, messages)) => Msg::Loaded {
+                Ok((state, name, channels, messages)) => Msg::Loaded {
+                    state,
                     name,
                     channels,
                     messages,
@@ -284,8 +360,7 @@ impl HiveApp {
     }
 
     fn select(&mut self, channel: Channel) {
-        let Some(server) = self.server.clone() else { return };
-        let server_id = server.id().to_string();
+        let Some(state) = self.server.clone() else { return };
 
         self.current = Some(channel.clone());
         self.messages.clear();
@@ -301,7 +376,7 @@ impl HiveApp {
                 let rows = rest.recent(&channel.room, 60).await?;
                 Ok::<_, hive_core::Error>(
                     rows.into_iter()
-                        .map(|row| show(&server, &server_id, &channel.room, row))
+                        .map(|row| show(&state, &channel, row))
                         .collect::<Vec<_>>(),
                 )
             }
@@ -317,7 +392,7 @@ impl HiveApp {
     }
 
     fn send(&mut self) {
-        let (Some(server), Some(channel)) = (self.server.clone(), self.current.clone()) else {
+        let (Some(state), Some(channel)) = (self.server.clone(), self.current.clone()) else {
             return;
         };
         let text = self.draft.trim().to_string();
@@ -337,15 +412,15 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                let sealed = new_message(
-                    &server,
+                // Seals at the current epoch and posts through the gate when the
+                // server is protected.
+                let sealed = state.seal_message(
                     &identity,
-                    &channel.room,
+                    &channel,
                     &text,
                     chrono::Utc::now().timestamp_millis(),
                 )?;
-                rest.insert(server.id(), &channel.room, &sealed.iv, &sealed.ct)
-                    .await?;
+                state.post(&rest, &channel.room, &sealed).await?;
                 Ok::<_, hive_core::Error>(())
             }
             .await;
@@ -359,9 +434,8 @@ impl HiveApp {
     }
 
     fn rename_server(&mut self) {
-        let (Some(server), name) = (self.server.clone(), self.rename_input.trim().to_string()) else {
-            return;
-        };
+        let Some(state) = self.server.clone() else { return };
+        let name = self.rename_input.trim().to_string();
         if name.is_empty() {
             return;
         }
@@ -375,14 +449,17 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                let event = rename_server_event(
-                    &server,
+                let mut obj = serde_json::Map::new();
+                obj.insert("k".into(), serde_json::json!("rename-server"));
+                obj.insert("name".into(), serde_json::json!(name));
+
+                let sealed = state.seal_event(
                     &identity,
-                    &name,
+                    state.secret.meta_room(),
+                    obj,
                     chrono::Utc::now().timestamp_millis(),
                 )?;
-                rest.insert(server.id(), server.meta_room(), &event.iv, &event.ct)
-                    .await?;
+                state.post(&rest, state.secret.meta_room(), &sealed).await?;
                 Ok::<_, hive_core::Error>(())
             }
             .await;
@@ -396,12 +473,8 @@ impl HiveApp {
     }
 
     fn add_channel(&mut self) {
-        let (Some(server), name) = (
-            self.server.clone(),
-            self.new_channel_input.trim().to_string(),
-        ) else {
-            return;
-        };
+        let Some(state) = self.server.clone() else { return };
+        let name = self.new_channel_input.trim().to_string();
         if name.is_empty() {
             return;
         }
@@ -416,15 +489,20 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                let channel = make_channel(&server, &name)?;
-                let event = channel_event(
-                    &server,
+                let channel = make_channel(&state.secret, &name)?;
+
+                let mut obj = serde_json::Map::new();
+                obj.insert("k".into(), serde_json::json!("channel"));
+                obj.insert("id".into(), serde_json::json!(channel.id));
+                obj.insert("name".into(), serde_json::json!(channel.name));
+
+                let sealed = state.seal_event(
                     &identity,
-                    &channel,
+                    state.secret.meta_room(),
+                    obj,
                     chrono::Utc::now().timestamp_millis(),
                 )?;
-                rest.insert(server.id(), server.meta_room(), &event.iv, &event.ct)
-                    .await?;
+                state.post(&rest, state.secret.meta_room(), &sealed).await?;
                 Ok::<_, hive_core::Error>(())
             }
             .await;
@@ -441,13 +519,13 @@ impl HiveApp {
 // ---------------------------------------------------------------- helpers
 
 /// Read the server's name out of the settings log.
-fn read_server_name(server: &ServerSecret, rows: &[Row]) -> Option<String> {
-    let room = server.meta_room();
+fn read_server_name(state: &ServerState, rows: &[Row]) -> Option<String> {
+    let room = state.secret.meta_room();
     let mut name = None;
 
     for row in rows {
-        if let Ok(event) = open_row(server, room, row) {
-            if verify_event(&event, server.id(), room, row.created_at).is_err() {
+        if let Ok(event) = state.open(room, row) {
+            if verify_event(&event, state.secret.id(), room, row.created_at).is_err() {
                 continue;
             }
             if let (Some(k), Some(n)) = (
@@ -465,10 +543,10 @@ fn read_server_name(server: &ServerSecret, rows: &[Row]) -> Option<String> {
 }
 
 /// Decrypt and verify one row, keeping failures visible.
-fn show(server: &ServerSecret, server_id: &str, room: &str, row: Row) -> Shown {
+fn show(state: &ServerState, channel: &Channel, row: Row) -> Shown {
     let when = row.created_at.format("%H:%M:%S").to_string();
 
-    match open_row(server, room, &row) {
+    match state.open_in(Some(&channel.id), &channel.room, &row) {
         Err(e) => Shown {
             id: row.id,
             uid: "????????".into(),
@@ -485,7 +563,7 @@ fn show(server: &ServerSecret, server_id: &str, room: &str, row: Row) -> Shown {
                 .unwrap_or("????????")
                 .to_string();
 
-            match verify_event(&event, server_id, room, row.created_at) {
+            match verify_event(&event, state.secret.id(), &channel.room, row.created_at) {
                 Ok(v) => Shown {
                     id: row.id,
                     uid: v.uid,
@@ -549,10 +627,12 @@ impl eframe::App for HiveApp {
             self.busy = false;
             match msg {
                 Msg::Loaded {
+                    state,
                     name,
                     channels,
                     messages,
                 } => {
+                    self.server = Some(state);
                     self.server_name = name.or(self.server_name.take());
                     self.rename_input = self.server_name.clone().unwrap_or_default();
                     self.current = channels.first().cloned();
@@ -560,6 +640,12 @@ impl eframe::App for HiveApp {
                     self.messages = messages;
                     self.status = Some("connected".into());
                     self.error = None;
+                }
+                Msg::Joined(secret) => {
+                    self.invite = Some(secret.fragment());
+                    self.secret = Some(secret);
+                    self.status = Some("joined".into());
+                    self.load_server();
                 }
                 Msg::Rows(rows) => {
                     let bad = rows.iter().filter(|m| !m.trusted).count();
@@ -712,13 +798,26 @@ impl HiveApp {
                     );
                 });
 
-                if let Some(server) = &self.server {
+                if let Some(state) = &self.server {
                     ui.label(
-                        RichText::new(short(server.id(), 18))
+                        RichText::new(short(state.secret.id(), 18))
                             .small()
                             .monospace()
                             .color(MUTED),
                     );
+
+                    if state.is_protected() {
+                        let text = if state.unlocked() {
+                            format!("protected · key version {}", state.epoch())
+                        } else {
+                            format!("locked · key version {}", state.epoch())
+                        };
+                        ui.label(RichText::new(text).small().color(if state.unlocked() {
+                            MUTED
+                        } else {
+                            DANGER
+                        }));
+                    }
                 }
 
                 ui.add_space(10.0);
@@ -978,13 +1077,31 @@ fn selftest() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(async {
         let server = ServerSecret::from_link(&secret)?;
         let rest = Rest::new(SupabaseConfig::from_env()?)?;
+        let identity = load_or_create_identity();
 
-        let meta = rest.oldest(server.meta_room(), 500).await?;
-        let name = read_server_name(&server, &meta).unwrap_or_else(|| "(unnamed)".to_string());
-        let channels = channels_from_log(&server, &meta)?;
+        let state = ServerState::load(&rest, server, &identity).await?;
+        let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+
+        let name = read_server_name(&state, &meta).unwrap_or_else(|| "(unnamed)".to_string());
+        let channels = channels_from_log_with(&state.secret, &meta, |row| {
+            state.open(state.secret.meta_room(), row)
+        })?;
 
         println!("server   {name}");
-        println!("id       {}", server.id());
+        println!("id       {}", state.secret.id());
+        println!(
+            "kind     {}{}",
+            if state.is_protected() {
+                "protected"
+            } else {
+                "unprotected"
+            },
+            if state.is_protected() {
+                format!(", key version {}", state.epoch())
+            } else {
+                String::new()
+            }
+        );
         println!("channels {}", channels.len());
 
         let mut total = 0;
@@ -995,7 +1112,7 @@ fn selftest() -> Result<(), Box<dyn std::error::Error>> {
             println!("\n#{0}  ({1} rows)", channel.name, rows.len());
 
             for row in rows.iter().rev() {
-                let message = show(&server, server.id(), &channel.room, row.clone());
+                let message = show(&state, channel, row.clone());
                 total += 1;
                 if !message.trusted {
                     bad += 1;

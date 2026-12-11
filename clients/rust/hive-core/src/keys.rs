@@ -48,6 +48,12 @@ pub struct KeyRing {
     /// The epoch-0 write token, derived straight from the secret
     /// (`hive/write/v2/e0`). Not a function of the key, which is why it is stored.
     pub wt0: String,
+    /// Per-channel keys: channel id -> version -> key.
+    ///
+    /// A channel in a protected server gets its own key when not everyone in the
+    /// server may read it. Channel rows are then sealed with it and carry a `c<v>:`
+    /// prefix instead of `e<n>:` (upstream `chanLayer`).
+    pub channels: BTreeMap<String, BTreeMap<u32, [u8; 32]>>,
     /// Key events this client could not read. Non-zero on a protected server where
     /// this device is not in the roster: it means rows above epoch 0 will be locked.
     pub skipped: usize,
@@ -90,6 +96,19 @@ impl KeyRing {
                 };
 
             let kind = event.get("k").and_then(Value::as_str).unwrap_or("");
+
+            // Per-channel keys travel in their own event kind, wrapped with a
+            // different context (`pid|ch|<channelId>`), so they are handled apart
+            // from the server-key events below.
+            if kind == "chan-keys" {
+                if absorb_chan_keys(server, identity, &event, &mut ring, &uid) {
+                    // absorbed
+                } else {
+                    skipped += 1;
+                }
+                continue;
+            }
+
             if kind != "keys" && kind != "protect" {
                 continue;
             }
@@ -117,7 +136,7 @@ impl KeyRing {
                 continue;
             };
 
-            match unwrap_for(server, identity, epk, wrap) {
+            match unwrap_for(identity, &server.keys.pid, epk, wrap) {
                 Ok((e, key, manage, owner)) => {
                     ring.epochs.insert(e, key);
                     if let Some(m) = manage {
@@ -145,6 +164,20 @@ impl KeyRing {
         self.epochs.contains_key(&epoch)
     }
 
+    /// The current key for a channel, if this device has one.
+    ///
+    /// Returns the highest version it holds; a channel with no key uses the server
+    /// key instead, which is the unprotected and pre-key case.
+    pub fn channel_current(&self, channel_id: &str) -> Option<(u32, &[u8; 32])> {
+        let versions = self.channels.get(channel_id)?;
+        let (version, key) = versions.iter().next_back()?;
+        Some((*version, key))
+    }
+
+    pub fn channel_key(&self, channel_id: &str, version: u32) -> Option<&[u8; 32]> {
+        self.channels.get(channel_id)?.get(&version)
+    }
+
     /// The write token for an epoch.
     ///
     /// Epoch 0 is the exception: its token is `hive/write/v2/e0` from the secret,
@@ -165,10 +198,93 @@ impl KeyRing {
     }
 }
 
-/// Unwrap one `w` entry into `(epoch, key, manage, owner)`.
-fn unwrap_for(
+/// Absorb one `chan-keys` event: unwrap this member's copy of a channel key.
+///
+/// Returns false only when the event is malformed. An event that carries wraps for
+/// other members but none for us is not a failure — it simply is not our key.
+fn absorb_chan_keys(
     server: &ServerSecret,
     identity: &Identity,
+    event: &Value,
+    ring: &mut KeyRing,
+    uid: &str,
+) -> bool {
+    let Some(channel_id) = event.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(epk) = event.get("epk").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(wraps) = event.get("w").and_then(Value::as_array) else {
+        return false;
+    };
+
+    let Some(wrap) = wraps
+        .iter()
+        .find(|w| w.get("u").and_then(Value::as_str) == Some(uid))
+    else {
+        return true;
+    };
+
+    let Some(iv) = wrap.get("iv").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(ct) = wrap.get("ct").and_then(Value::as_str) else {
+        return false;
+    };
+
+    // Channel wraps use their own context, which is why they cannot be confused
+    // with a server-key wrap for the same member.
+    let ctx = format!("{}|ch|{}", server.keys.pid, channel_id);
+    let wrap_key = match identity.wrap_key_for(&unb64u(epk).unwrap_or_default(), &ctx, uid) {
+        Ok(k) => k,
+        Err(_) => return false,
+    };
+
+    let aad = format!("hive/wrap|{ctx}|{uid}");
+    let inner: Value = match crate::crypto::unseal(&wrap_key, &aad, iv, ct)
+        .and_then(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Crypto(format!("channel wrap is not JSON: {e}")))
+        }) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+
+    let version = inner
+        .get("v")
+        .and_then(Value::as_u64)
+        .or_else(|| event.get("cv").and_then(Value::as_u64));
+
+    let Some(version) = version else {
+        return false;
+    };
+
+    let Some(key_b64) = inner.get("k").and_then(Value::as_str) else {
+        return false;
+    };
+
+    let Ok(raw) = unb64u(key_b64) else {
+        return false;
+    };
+    if raw.len() != 32 {
+        return false;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw);
+
+    ring.channels
+        .entry(channel_id.to_string())
+        .or_default()
+        .insert(version as u32, key);
+
+    true
+}
+
+/// Unwrap one `w` entry into `(epoch, key, manage, owner)`.
+fn unwrap_for(
+    identity: &Identity,
+    ctx: &str,
     epk: &str,
     wrap: &Value,
 ) -> Result<(u32, [u8; 32], Option<String>, Option<String>)> {
@@ -183,9 +299,9 @@ fn unwrap_for(
 
     let uid = identity.uid();
     let ephemeral_public = unb64u(epk)?;
-    let wrap_key = identity.wrap_key_for(&ephemeral_public, &server.keys.pid, &uid)?;
+    let wrap_key = identity.wrap_key_for(&ephemeral_public, ctx, &uid)?;
 
-    let aad = format!("hive/wrap|{}|{}", server.keys.pid, uid);
+    let aad = format!("hive/wrap|{ctx}|{uid}");
     let inner: Value = serde_json::from_slice(&crate::crypto::unseal(&wrap_key, &aad, iv, ct)?)
         .map_err(|e| Error::Crypto(format!("wrap is not JSON: {e}")))?;
 

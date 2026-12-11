@@ -21,8 +21,20 @@ use std::path::{Path, PathBuf};
 use crate::crypto::unb64u;
 use crate::identity::Identity;
 
-/// `%APPDATA%\hive-rust\identity` on Windows, `~/.config/hive-rust/identity` elsewhere.
+/// `%APPDATA%\hive-rust\identity.b64` on Windows, `~/.config/hive-rust/identity.b64`
+/// elsewhere.
+///
+/// `HIVE_IDENTITY` overrides the path. That matters for two real cases: a portable
+/// install on a USB stick, and any environment where the profile directory is not
+/// writable — without it the app silently mints a new device on every launch and
+/// every key wrapped to the old one is lost.
 pub fn default_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("HIVE_IDENTITY") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
         .or_else(|_| std::env::var("XDG_CONFIG_HOME").map(PathBuf::from))
@@ -35,6 +47,10 @@ pub fn default_path() -> PathBuf {
 }
 
 /// Load the identity at `path`, creating and saving one if there is none.
+///
+/// A save failure is not fatal — the session still works — but it is reported on
+/// stderr, because a device that cannot remember its key will look "logged out" and
+/// lose every server key wrapped to it.
 pub fn load_or_create(path: &Path) -> Identity {
     if let Ok(text) = std::fs::read_to_string(path) {
         let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -50,7 +66,7 @@ pub fn load_or_create(path: &Path) -> Identity {
             [sign] => {
                 // Pre-ECDH file: keep the uid, add the half that receives wraps.
                 if let Ok(id) = Identity::from_b64(sign) {
-                    let _ = save(path, &id);
+                    warn_on_save_failure(save(path, &id), path);
                     return id;
                 }
             }
@@ -59,8 +75,18 @@ pub fn load_or_create(path: &Path) -> Identity {
     }
 
     let id = Identity::generate();
-    let _ = save(path, &id);
+    warn_on_save_failure(save(path, &id), path);
     id
+}
+
+fn warn_on_save_failure(result: std::io::Result<()>, path: &Path) {
+    if let Err(e) = result {
+        eprintln!(
+            "warning: could not save the device identity to {}: {e}\n\
+             This device will not remember its keys; set HIVE_IDENTITY to a writable path.",
+            path.display()
+        );
+    }
 }
 
 /// Write an identity to `path`, creating parent directories.

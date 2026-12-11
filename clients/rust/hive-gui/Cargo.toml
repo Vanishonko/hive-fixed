@@ -22,6 +22,7 @@ eframe = { version = "0.38", default-features = false, features = [
 egui = "0.38"
 tokio = { workspace = true }
 chrono = { workspace = true }
+serde_json = { workspace = true }
 # A "Paste" button, so pasting never depends on the platform clipboard events
 # working: reading the clipboard directly is one small dependency and removes a
 # whole class of "Ctrl+V does nothing" reports.

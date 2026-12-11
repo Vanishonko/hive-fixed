@@ -193,8 +193,36 @@ async fn main() -> anyhow::Result<()> {
             println!("joined!");
             println!("server id  {}", secret.id());
             println!("secret     {}", secret.fragment());
+
+            // Announce this device in the roster. Without it the other clients cannot
+            // address us at all — no channel keys, no member list entry.
+            let state = ServerState::load(&rest, secret.clone(), &identity).await?;
+            let event = state.member_event(
+                &identity,
+                "Hive Light",
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            match state.post(&rest, state.secret.meta_room(), &event).await {
+                Ok(row) => println!("roster     published as Hive Light (row {})", row.id),
+                Err(e) => println!("roster     could not publish: {e}"),
+            }
+
             println!();
             println!("Open it with:  hive tail {}", secret.fragment());
+        }
+
+        "profile" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "profile");
+            let name = args.get(2).cloned().unwrap_or_else(|| "Hive Light".into());
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+
+            let event =
+                state.profile_event(&identity, &name, chrono::Utc::now().timestamp_millis())?;
+            let row = state.post(&rest, state.secret.meta_room(), &event).await?;
+            println!("roster updated: {name} (row {})", row.id);
         }
 
         "say" => {
@@ -233,7 +261,7 @@ async fn main() -> anyhow::Result<()> {
 
             let sealed = state.seal_message(
                 &identity,
-                &channel.room,
+                &channel,
                 text.trim(),
                 chrono::Utc::now().timestamp_millis(),
             )?;
@@ -251,6 +279,82 @@ async fn main() -> anyhow::Result<()> {
                 },
                 if sealed.zipped { ", deflated" } else { "" }
             );
+        }
+
+        "meta" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "meta");
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+            let uid = identity.uid();
+
+            println!("{} settings row(s) as {uid}", meta.len());
+
+            for row in &meta {
+                let layer = hive_core::layer::parse(&row.iv);
+
+                match layer {
+                    hive_core::layer::Layer::KeyExchange { iv } => {
+                        let opened = hive_core::crypto::unseal(
+                            &state.secret.keys.kx,
+                            state.secret.meta_room(),
+                            &iv,
+                            &row.ct,
+                        )
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
+                                hive_core::Error::Crypto(format!("not JSON: {e}"))
+                            })
+                        });
+
+                        match opened {
+                            Ok(event) => {
+                                let kind = event
+                                    .get("k")
+                                    .and_then(|k| k.as_str())
+                                    .unwrap_or("?");
+                                let for_me = event
+                                    .get("w")
+                                    .and_then(|w| w.as_array())
+                                    .map(|ws| {
+                                        ws.iter().any(|w| {
+                                            w.get("u").and_then(|u| u.as_str()) == Some(uid.as_str())
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                let extra = match kind {
+                                    "chan-keys" => format!(
+                                        "channel {} v{}",
+                                        event.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                        event.get("cv").and_then(|v| v.as_u64()).unwrap_or(0)
+                                    ),
+                                    "keys" | "protect" => format!(
+                                        "epoch {}",
+                                        event.get("e").and_then(|v| v.as_u64()).unwrap_or(0)
+                                    ),
+                                    _ => String::new(),
+                                };
+                                println!(
+                                    "  #{:<5} x:  {:<10} {:<26} wrap_for_me={}",
+                                    row.id, kind, extra, for_me
+                                );
+                            }
+                            Err(e) => println!("  #{:<5} x:  <unreadable: {e}>", row.id),
+                        }
+                    }
+                    hive_core::layer::Layer::Epoch { epoch, .. } => {
+                        println!("  #{:<5} e{epoch}: plain settings row", row.id)
+                    }
+                    hive_core::layer::Layer::Channel { version, .. } => {
+                        println!("  #{:<5} c{version}: <-- surprising in the meta log", row.id)
+                    }
+                    hive_core::layer::Layer::Plaintext => {
+                        println!("  #{:<5} plaintext", row.id)
+                    }
+                }
+            }
         }
 
         "channels" => {
@@ -337,7 +441,7 @@ async fn main() -> anyhow::Result<()> {
             let mut bad = 0;
             for row in rows.iter().rev() {
                 let stamp = row.created_at.format("%Y-%m-%d %H:%M:%S");
-                match state.open(&channel.room, row) {
+                match state.open_in(Some(&channel.id), &channel.room, row) {
                     Ok(event) => {
                         match hive_core::event::verify_event(
                             &event,

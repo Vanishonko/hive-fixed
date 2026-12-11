@@ -96,11 +96,36 @@ pub fn new_event_at(
     ts_ms: i64,
     allow_zip: bool,
 ) -> Result<SealedEvent> {
+    let prefix = if epoch > 0 {
+        format!("e{epoch}:")
+    } else {
+        String::new()
+    };
+    new_event_with_prefix(
+        server_id, key, &prefix, identity, room, obj, ts_ms, allow_zip,
+    )
+}
+
+/// Sign and seal an event with any `iv` prefix: none, `e<n>:`, or `c<v>:`.
+///
+/// The prefix is how a reader knows which key to use before trying, so it has to
+/// match the key it was sealed with exactly.
+#[allow(clippy::too_many_arguments)]
+pub fn new_event_with_prefix(
+    server_id: &str,
+    key: &[u8; crate::crypto::KEY_LEN],
+    prefix: &str,
+    identity: &Identity,
+    room: &str,
+    obj: Map<String, Value>,
+    ts_ms: i64,
+    allow_zip: bool,
+) -> Result<SealedEvent> {
     let event = sign_object(identity, server_id, room, obj, ts_ms)?;
 
     let mut sealed = seal_event(key, room, &event, allow_zip)?;
-    if epoch > 0 {
-        sealed.iv = format!("e{epoch}:{}", sealed.iv);
+    if !prefix.is_empty() {
+        sealed.iv = format!("{prefix}{}", sealed.iv);
     }
     Ok(sealed)
 }

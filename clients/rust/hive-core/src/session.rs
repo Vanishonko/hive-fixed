@@ -21,6 +21,7 @@ use crate::rest::{Rest, ServerInfo};
 use crate::{Error, Result};
 
 /// Everything needed to read from and post to one server.
+#[derive(Clone)]
 pub struct ServerState {
     pub secret: ServerSecret,
     pub ring: KeyRing,
@@ -68,7 +69,10 @@ impl ServerState {
     }
 
     /// Decrypt one row, choosing the key by the `iv` layer.
-    pub fn open(&self, room: &str, row: &Row) -> Result<Value> {
+    ///
+    /// `channel_id` is needed because a `c<v>:` row names only the key version, not
+    /// the channel — the caller knows which channel it just read.
+    pub fn open_in(&self, channel_id: Option<&str>, room: &str, row: &Row) -> Result<Value> {
         match layer::parse(&row.iv) {
             Layer::Plaintext => serde_json::from_str(&row.ct)
                 .map_err(|e| Error::Crypto(format!("plaintext row is not JSON: {e}"))),
@@ -90,11 +94,28 @@ impl ServerState {
                 "this is a key event, not a message".into(),
             )),
 
-            Layer::Channel { version, .. } => Err(Error::Unsupported(format!(
-                "this row belongs to a private channel (key version {version}), which this \
-                 client cannot open yet"
-            ))),
+            Layer::Channel { version, iv, .. } => {
+                let Some(channel_id) = channel_id else {
+                    return Err(Error::Unsupported(
+                        "a private-channel row was read without knowing its channel".into(),
+                    ));
+                };
+                let key = self.ring.channel_key(channel_id, version).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "this channel uses its own key (version {version}) and this device does \
+                         not have it"
+                    ))
+                })?;
+                let bytes = crate::crypto::unseal(key, room, &iv, &row.ct)?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::Crypto(format!("row payload is not JSON: {e}")))
+            }
         }
+    }
+
+    /// Decrypt a row that is not tied to a channel (settings log, lobby).
+    pub fn open(&self, room: &str, row: &Row) -> Result<Value> {
+        self.open_in(None, room, row)
     }
 
     /// Sign and seal an arbitrary event at the current epoch.
@@ -119,18 +140,102 @@ impl ServerState {
         new_event_at(self.secret.id(), key, epoch, identity, room, obj, ts_ms, false)
     }
 
-    /// Sign and seal a message to send into `room`.
+    /// Sign and seal an event for a channel, using that channel's own key when it has
+    /// one.
+    ///
+    /// This matters for writing, not just reading: once a channel has a key, the
+    /// reference client drops rows that are still sealed with the server key
+    /// (`rowAllowed`). Posting with the wrong key would look like it worked and be
+    /// invisible to everyone else.
+    pub fn seal_in_channel(
+        &self,
+        identity: &Identity,
+        channel: &crate::settings::Channel,
+        obj: serde_json::Map<String, Value>,
+        ts_ms: i64,
+        allow_zip: bool,
+    ) -> Result<SealedEvent> {
+        if let Some((version, key)) = self.ring.channel_current(&channel.id) {
+            return crate::event::new_event_with_prefix(
+                self.secret.id(),
+                key,
+                &format!("c{version}:"),
+                identity,
+                &channel.room,
+                obj,
+                ts_ms,
+                allow_zip,
+            );
+        }
+
+        let epoch = self.epoch();
+        let key = self.ring.key(epoch).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "this device does not have server key version {epoch}, so it cannot post. \
+                 Someone in the server has to let it in again."
+            ))
+        })?;
+
+        crate::event::new_event_at(
+            self.secret.id(),
+            key,
+            epoch,
+            identity,
+            &channel.room,
+            obj,
+            ts_ms,
+            allow_zip,
+        )
+    }
+
+    /// Sign and seal a message to send into a channel.
     pub fn seal_message(
         &self,
         identity: &Identity,
-        room: &str,
+        channel: &crate::settings::Channel,
         text: &str,
         ts_ms: i64,
     ) -> Result<SealedEvent> {
         let mut obj = serde_json::Map::new();
         obj.insert("k".into(), serde_json::json!("msg"));
         obj.insert("t".into(), serde_json::json!(text));
-        self.seal_event(identity, room, obj, ts_ms)
+        self.seal_in_channel(identity, channel, obj, ts_ms, true)
+    }
+
+    /// Publish this device's roster entry: `{k:"member", name, ek}`.
+    ///
+    /// This is how the rest of the server learns that this device exists and, more
+    /// importantly for a protected server, its ECDH public key. Without a roster row
+    /// other clients cannot wrap anything to us — no channel keys, no nickname, no
+    /// member-list entry — so it is posted immediately after joining and on rename.
+    pub fn member_event(
+        &self,
+        identity: &Identity,
+        display_name: &str,
+        ts_ms: i64,
+    ) -> Result<SealedEvent> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("k".into(), serde_json::json!("member"));
+        obj.insert("name".into(), serde_json::json!(display_name));
+        // 87 base64url characters: the raw uncompressed P-256 point.
+        obj.insert("ek".into(), serde_json::json!(identity.ecdh_public_b64()));
+
+        self.seal_event(identity, self.secret.meta_room(), obj, ts_ms)
+    }
+
+    /// Update the roster entry after a change (`k:"profile"`, same fields).
+    pub fn profile_event(
+        &self,
+        identity: &Identity,
+        display_name: &str,
+        ts_ms: i64,
+    ) -> Result<SealedEvent> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("k".into(), serde_json::json!("profile"));
+        obj.insert("name".into(), serde_json::json!(display_name));
+        obj.insert("ek".into(), serde_json::json!(identity.ecdh_public_b64()));
+
+        self.seal_event(identity, self.secret.meta_room(), obj, ts_ms)
     }
 
     /// Append a sealed row: direct insert when unprotected, `hive_post` when not.
@@ -264,15 +369,45 @@ mod tests {
     fn sealed_messages_carry_the_epoch_prefix() {
         let s = state(true, 2, &[1, 2]);
         let me = Identity::generate();
-        let sealed = s.seal_message(&me, "room", "hello", 1).unwrap();
+        let channel = crate::settings::Channel {
+            id: "chan".into(),
+            name: "general".into(),
+            room: "room".into(),
+        };
+        let sealed = s.seal_message(&me, &channel, "hello", 1).unwrap();
         assert!(sealed.iv.starts_with("e2:"), "iv was {}", sealed.iv);
+    }
+
+    #[test]
+    fn a_channel_key_takes_precedence_over_the_server_key() {
+        let mut s = state(true, 2, &[1, 2]);
+        s.ring
+            .channels
+            .entry("chan".into())
+            .or_default()
+            .insert(1, [0x5Au8; 32]);
+
+        let me = Identity::generate();
+        let channel = crate::settings::Channel {
+            id: "chan".into(),
+            name: "general".into(),
+            room: "room".into(),
+        };
+
+        let sealed = s.seal_message(&me, &channel, "hello", 1).unwrap();
+        assert!(sealed.iv.starts_with("c1:"), "iv was {}", sealed.iv);
     }
 
     #[test]
     fn unprotected_messages_have_no_prefix() {
         let s = state(false, 0, &[]);
         let me = Identity::generate();
-        let sealed = s.seal_message(&me, "room", "hello", 1).unwrap();
+        let channel = crate::settings::Channel {
+            id: "chan".into(),
+            name: "general".into(),
+            room: "room".into(),
+        };
+        let sealed = s.seal_message(&me, &channel, "hello", 1).unwrap();
         assert!(!sealed.iv.contains(':'), "iv was {}", sealed.iv);
     }
 
@@ -280,7 +415,15 @@ mod tests {
     fn a_locked_device_cannot_seal() {
         let s = state(true, 5, &[1, 2]);
         let me = Identity::generate();
-        let err = s.seal_message(&me, "room", "hello", 1).unwrap_err().to_string();
+        let channel = crate::settings::Channel {
+            id: "chan".into(),
+            name: "general".into(),
+            room: "room".into(),
+        };
+        let err = s
+            .seal_message(&me, &channel, "hello", 1)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("version 5"), "message was: {err}");
     }
 }

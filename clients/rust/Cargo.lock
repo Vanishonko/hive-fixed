@@ -1226,6 +1226,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "hive-core",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1262,6 +1263,7 @@ dependencies = [
  "eframe",
  "egui",
  "hive-core",
+ "serde_json",
  "tokio",
 ]
 
