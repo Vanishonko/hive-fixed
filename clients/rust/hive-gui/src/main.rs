@@ -1255,7 +1255,9 @@ fn inline_text(ui: &mut egui::Ui, palette: &Palette, inline: &hive_core::format:
         Inline::Bold(_) => rich.strong(),
         Inline::Italic(_) => rich.italics(),
         Inline::Strike(_) => rich.strikethrough(),
-        Inline::Code(_) => rich.monospace().background_color(palette.bg3),
+        // Inline code keeps the body size: dropping to the monospace text style
+        // would shrink it to 13 pt mid-sentence.
+        Inline::Code(_) => rich.monospace().size(14.5).background_color(palette.bg3),
         // A spoiler is painted out until the reader points at it: same colour as
         // its own background, revealed by the hover tooltip below.
         Inline::Spoiler(_) => rich.background_color(palette.muted).color(palette.bg3),
@@ -2398,6 +2400,7 @@ impl HiveApp {
     }
 
     /// One message: time gutter, author and body on one line, hover actions.
+    /// One message: time, author and body on one line, reactions beneath.
     fn message_row(
         &self,
         ui: &mut egui::Ui,
@@ -2408,65 +2411,58 @@ impl HiveApp {
         let blocks = hive_core::format::parse(&m.text);
 
         ui.horizontal_top(|ui| {
-            ui.add_space(18.0);
-
-            // time gutter
-            ui.allocate_ui_with_layout(
-                egui::vec2(46.0, 18.0),
-                egui::Layout::right_to_left(egui::Align::Min),
-                |ui| {
-                    ui.label(
-                        RichText::new(&m.when)
-                            .size(10.5)
-                            .color(self.palette.muted.gamma_multiply(0.85)),
-                    )
-                    .on_hover_text(format!("message #{}", m.id));
-                },
-            );
-
-            ui.add_space(4.0);
+            ui.add_space(16.0);
 
             let column = ui.vertical(|ui| {
                 if let Some(target) = m.reply_to {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("↩ replying to #{target}"))
-                                .size(10.5)
+                            RichText::new(format!("replying to #{target}"))
+                                .size(11.0)
                                 .color(self.palette.muted),
                         );
                     });
                 }
 
                 ui.horizontal_wrapped(|ui| {
-                    let author = if mine {
-                        "you".to_string()
-                    } else {
-                        short(&m.uid, 8)
-                    };
+                    // One even gap between every part of the line.
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
                     ui.label(
-                        RichText::new(author)
-                            .size(13.0)
-                            .strong()
-                            .color(if mine {
-                                self.palette.accent
-                            } else {
-                                self.palette.link
-                            }),
+                        RichText::new(&m.when)
+                            .size(11.0)
+                            .monospace()
+                            .color(self.palette.muted),
+                    )
+                    .on_hover_text(format!("message #{}", m.id));
+
+                    ui.label(
+                        RichText::new(if mine {
+                            "you".to_string()
+                        } else {
+                            short(&m.uid, 8)
+                        })
+                        .size(13.5)
+                        .strong()
+                        .color(if mine {
+                            self.palette.accent
+                        } else {
+                            self.palette.link
+                        }),
                     );
 
                     if m.edited {
                         ui.label(
                             RichText::new("(edited)")
-                                .size(10.0)
+                                .size(11.0)
                                 .color(self.palette.muted),
                         );
                     }
 
                     if !m.trusted {
                         ui.label(
-                            RichText::new("🔒 cannot read")
-                                .size(11.0)
+                            RichText::new("cannot read")
+                                .size(12.0)
                                 .color(self.palette.danger),
                         )
                         .on_hover_text(&m.why);
@@ -2477,8 +2473,6 @@ impl HiveApp {
                             inline_text(ui, &self.palette, inline, false);
                         }
                     }
-
-                    ui.add_space(2.0);
                 });
 
                 if m.trusted
@@ -2490,48 +2484,47 @@ impl HiveApp {
 
                 if !m.reactions.is_empty() {
                     ui.horizontal(|ui| {
-                        ui.add_space(1.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         for (emoji, count) in &m.reactions {
                             let mine_here = m.mine.iter().any(|e| e == emoji);
                             if reaction_chip(ui, &self.palette, emoji, *count, mine_here)
                                 .clicked()
                             {
-                                actions.push(UiAction::React(m.id, emoji.clone(), !mine_here));
+                                actions.push(UiAction::React(
+                                    m.id,
+                                    emoji.clone(),
+                                    !mine_here,
+                                ));
                             }
                         }
                     });
                 }
             });
 
-            let hovered = column.response.hovered();
+            if column.response.hovered() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.add_space(12.0);
 
-            if hovered {
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Min),
-                    |ui| {
-                        ui.add_space(12.0);
-
-                        if mine && icon_button(ui, &self.palette, "✕", "delete").clicked() {
-                            actions.push(UiAction::Delete(m.id));
+                    if mine && icon_button(ui, &self.palette, "✕", "delete").clicked() {
+                        actions.push(UiAction::Delete(m.id));
+                    }
+                    if mine && icon_button(ui, &self.palette, "✎", "edit").clicked() {
+                        actions.push(UiAction::Edit(m.id));
+                    }
+                    if icon_button(ui, &self.palette, "↩", "reply").clicked() {
+                        actions.push(UiAction::Reply(m.id));
+                    }
+                    for emoji in ["👍", "❤️", "😂"] {
+                        if icon_button(ui, &self.palette, emoji, emoji).clicked() {
+                            let on = !m.mine.iter().any(|e| e == emoji);
+                            actions.push(UiAction::React(m.id, emoji.to_string(), on));
                         }
-                        if mine && icon_button(ui, &self.palette, "✎", "edit").clicked() {
-                            actions.push(UiAction::Edit(m.id));
-                        }
-                        if icon_button(ui, &self.palette, "↩", "reply").clicked() {
-                            actions.push(UiAction::Reply(m.id));
-                        }
-                        for emoji in ["👍", "❤️", "😂"] {
-                            if icon_button(ui, &self.palette, emoji, emoji).clicked() {
-                                let on = !m.mine.iter().any(|e| e == emoji);
-                                actions.push(UiAction::React(m.id, emoji.to_string(), on));
-                            }
-                        }
-                    },
-                );
+                    }
+                });
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(7.0);
     }
 
     /// The composer bar at the bottom of the chat.

@@ -157,9 +157,12 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
         style
             .text_styles
             .insert(TextStyle::Heading, FontId::proportional(21.0));
+        // 15.5 pt body: comfortable for a chat log at 100% scaling, and still
+        // comfortable at 125% where 16 would look oversized against the 13 pt
+        // controls.
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::proportional(15.0));
+            .insert(TextStyle::Body, FontId::proportional(15.5));
         style
             .text_styles
             .insert(TextStyle::Button, FontId::proportional(15.0));
@@ -168,7 +171,7 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
             .insert(TextStyle::Small, FontId::proportional(12.0));
         style
             .text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(12.0));
+            .insert(TextStyle::Monospace, FontId::monospace(13.0));
     });
 }
 

@@ -1,0 +1,127 @@
+    /// One message: time, author and body on one line, reactions beneath.
+    fn message_row(
+        &self,
+        ui: &mut egui::Ui,
+        m: &Shown,
+        mine: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let blocks = hive_core::format::parse(&m.text);
+
+        ui.horizontal_top(|ui| {
+            ui.add_space(16.0);
+
+            let column = ui.vertical(|ui| {
+                if let Some(target) = m.reply_to {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("replying to #{target}"))
+                                .size(11.0)
+                                .color(self.palette.muted),
+                        );
+                    });
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    // One even gap between every part of the line.
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    ui.label(
+                        RichText::new(&m.when)
+                            .size(11.0)
+                            .monospace()
+                            .color(self.palette.muted),
+                    )
+                    .on_hover_text(format!("message #{}", m.id));
+
+                    ui.label(
+                        RichText::new(if mine {
+                            "you".to_string()
+                        } else {
+                            short(&m.uid, 8)
+                        })
+                        .size(13.5)
+                        .strong()
+                        .color(if mine {
+                            self.palette.accent
+                        } else {
+                            self.palette.link
+                        }),
+                    );
+
+                    if m.edited {
+                        ui.label(
+                            RichText::new("(edited)")
+                                .size(11.0)
+                                .color(self.palette.muted),
+                        );
+                    }
+
+                    if !m.trusted {
+                        ui.label(
+                            RichText::new("cannot read")
+                                .size(12.0)
+                                .color(self.palette.danger),
+                        )
+                        .on_hover_text(&m.why);
+                    } else if let [hive_core::format::Block::Paragraph(inlines)] =
+                        blocks.as_slice()
+                    {
+                        for inline in inlines {
+                            inline_text(ui, &self.palette, inline, false);
+                        }
+                    }
+                });
+
+                if m.trusted
+                    && !blocks.is_empty()
+                    && !matches!(blocks.as_slice(), [hive_core::format::Block::Paragraph(_)])
+                {
+                    message_body(ui, &self.palette, &blocks);
+                }
+
+                if !m.reactions.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (emoji, count) in &m.reactions {
+                            let mine_here = m.mine.iter().any(|e| e == emoji);
+                            if reaction_chip(ui, &self.palette, emoji, *count, mine_here)
+                                .clicked()
+                            {
+                                actions.push(UiAction::React(
+                                    m.id,
+                                    emoji.clone(),
+                                    !mine_here,
+                                ));
+                            }
+                        }
+                    });
+                }
+            });
+
+            if column.response.hovered() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.add_space(12.0);
+
+                    if mine && icon_button(ui, &self.palette, "✕", "delete").clicked() {
+                        actions.push(UiAction::Delete(m.id));
+                    }
+                    if mine && icon_button(ui, &self.palette, "✎", "edit").clicked() {
+                        actions.push(UiAction::Edit(m.id));
+                    }
+                    if icon_button(ui, &self.palette, "↩", "reply").clicked() {
+                        actions.push(UiAction::Reply(m.id));
+                    }
+                    for emoji in ["👍", "❤️", "😂"] {
+                        if icon_button(ui, &self.palette, emoji, emoji).clicked() {
+                            let on = !m.mine.iter().any(|e| e == emoji);
+                            actions.push(UiAction::React(m.id, emoji.to_string(), on));
+                        }
+                    }
+                });
+            }
+        });
+
+        ui.add_space(7.0);
+    }
+
