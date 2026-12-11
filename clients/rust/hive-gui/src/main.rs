@@ -210,11 +210,14 @@ enum Msg {
         messages: Vec<Shown>,
         log: hive_core::actions::ChannelLog,
         keyed: bool,
+        unread: std::collections::BTreeMap<String, usize>,
+        mentions: std::collections::BTreeMap<String, usize>,
     },
     Rows {
         rows: Vec<Shown>,
         log: hive_core::actions::ChannelLog,
         keyed: bool,
+        last_id: i64,
     },
     Posted,
     /// The lobby let us in: a server secret came back from a member.
@@ -278,6 +281,10 @@ struct HiveApp {
     /// only possible when this device holds that key.
     current_keyed: bool,
     messages: Vec<Shown>,
+    /// Unread counts and mention counts per channel id, for the open server.
+    unread: std::collections::BTreeMap<String, usize>,
+    mentions: std::collections::BTreeMap<String, usize>,
+
     /// The folded log behind `messages`, kept so live rows can be applied in place.
     log: hive_core::actions::ChannelLog,
     invite: Option<String>,
@@ -429,6 +436,8 @@ impl HiveApp {
             current_keyed: false,
             messages: Vec::new(),
             log: hive_core::actions::ChannelLog::new(),
+            unread: std::collections::BTreeMap::new(),
+            mentions: std::collections::BTreeMap::new(),
             invite: None,
             realtime: None,
             live_dirty: false,
@@ -957,6 +966,8 @@ impl HiveApp {
         let config = self.config.clone();
         let identity = self.identity.clone();
 
+        let read_marks = self.ui_state.read.clone();
+
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
@@ -1016,18 +1027,75 @@ impl HiveApp {
                     }
                 }
 
-                Ok::<_, hive_core::Error>((state, name, channels, messages, log, keyed))
+                // Unread counts: rows newer than this device's read mark, split into
+                // mentions of our own name and everything else. Our own messages never
+                // count as unread.
+                let my_name = hive_core::chankeys::roster(&meta, &state)
+                    .into_iter()
+                    .find(|m| m.uid == identity.uid())
+                    .map(|m| m.name.to_lowercase())
+                    .unwrap_or_default();
+
+                let mut unread = std::collections::BTreeMap::new();
+                let mut mentions = std::collections::BTreeMap::new();
+
+                for channel in &channels {
+                    let last_read = read_marks.get(&channel.id).copied().unwrap_or(0);
+                    let rows = rest.recent(&channel.room, 60).await.unwrap_or_default();
+
+                    let mut count = 0usize;
+                    let mut mention = 0usize;
+
+                    for row in &rows {
+                        if row.id <= last_read {
+                            continue;
+                        }
+                        let Ok(event) = state.open_in(Some(&channel.id), &channel.room, row) else {
+                            count += 1;
+                            continue;
+                        };
+                        let Ok(verified) =
+                            verify_event(&event, state.secret.id(), &channel.room, row.created_at)
+                        else {
+                            count += 1;
+                            continue;
+                        };
+                        if verified.uid == identity.uid() {
+                            continue;
+                        }
+                        count += 1;
+
+                        if !my_name.is_empty() {
+                            let text = event
+                                .get("t")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            if text.contains(&format!("@{my_name}"))
+                                || text.contains(&format!("@{my_name} "))
+                            {
+                                mention += 1;
+                            }
+                        }
+                    }
+
+                    unread.insert(channel.id.clone(), count);
+                    mentions.insert(channel.id.clone(), mention);
+                }
+                Ok::<_, hive_core::Error>((state, name, channels, messages, log, keyed, unread, mentions))
             }
             .await;
 
             let msg = match result {
-                Ok((state, name, channels, messages, log, keyed)) => Msg::Loaded {
+                Ok((state, name, channels, messages, log, keyed, unread, mentions)) => Msg::Loaded {
                     state,
                     name,
                     channels,
                     messages,
                     log,
                     keyed,
+                    unread,
+                    mentions,
                 },
                 Err(e) => Msg::Failed(e.to_string()),
             };
@@ -1060,12 +1128,13 @@ impl HiveApp {
                 let mut rows = rows;
                 rows.reverse(); // fold in row order
                 let (shown, log) = fold(&rows, &state, &channel, &identity.uid());
-                Ok::<_, hive_core::Error>((shown, log, keyed))
+                let last_id = rows.iter().map(|row| row.id).max().unwrap_or(0);
+                Ok::<_, hive_core::Error>((shown, log, keyed, last_id))
             }
             .await;
 
             let msg = match result {
-                Ok((rows, log, keyed)) => Msg::Rows { rows, log, keyed },
+                Ok((rows, log, keyed, last_id)) => Msg::Rows { rows, log, keyed, last_id },
                 Err(e) => Msg::Failed(e.to_string()),
             };
             let _ = tx.send(msg);
@@ -1345,6 +1414,9 @@ fn pending_rotation_path() -> std::path::PathBuf {
 struct UiState {
     last_server: Option<String>,
     last_channel: Option<String>,
+    /// channel id -> the newest row this device has read.
+    #[serde(default)]
+    read: std::collections::BTreeMap<String, i64>,
 }
 
 fn ui_state_path() -> std::path::PathBuf {
@@ -1662,7 +1734,11 @@ impl eframe::App for HiveApp {
                     messages,
                     log,
                     keyed,
+                    unread,
+                    mentions,
                 } => {
+                    self.unread = unread;
+                    self.mentions = mentions;
                     // A secret that opens nothing is not a server screen: say so and
                     // stay on the landing page rather than showing an empty shell.
                     if channels.is_empty() {
@@ -1793,9 +1869,17 @@ impl eframe::App for HiveApp {
                     self.status = Some("joined".into());
                     self.load_server();
                 }
-                Msg::Rows { rows, log, keyed } => {
+                Msg::Rows { rows, log, keyed, last_id } => {
                     self.current_keyed = keyed;
                     self.log = log;
+
+                    // Seeing a channel reads it.
+                    if let Some(channel) = self.current.clone() {
+                        self.ui_state.read.insert(channel.id.clone(), last_id);
+                        save_ui_state(&self.ui_state);
+                        self.unread.remove(&channel.id);
+                        self.mentions.remove(&channel.id);
+                    }
                     let bad = rows.iter().filter(|m| !m.trusted).count();
                     self.status = Some(format!(
                         "{} message(s){}",
@@ -1954,6 +2038,17 @@ impl HiveApp {
                 self.log.apply(row.id, row.created_at, &event, &uid);
                 let shown = shown_from_log(&self.log, &self.identity.uid());
                 self.messages = shown;
+
+                // A row we are looking at is read.
+                if let Some(channel) = self.current.clone() {
+                    let newest = self.ui_state.read.get(&channel.id).copied().unwrap_or(0);
+                    if row.id > newest {
+                        self.ui_state.read.insert(channel.id.clone(), row.id);
+                        save_ui_state(&self.ui_state);
+                        self.unread.remove(&channel.id);
+                        self.mentions.remove(&channel.id);
+                    }
+                }
             }
             Err(e) => {
                 self.messages.push(untrusted(&row, e));
@@ -2467,6 +2562,15 @@ impl HiveApp {
                 egui::vec2(4.0, 28.0),
             );
             painter.rect_filled(marker, 2.0, self.palette.text);
+
+            // A dot when the open server has unread channels.
+            if self.unread.values().any(|count| *count > 0) {
+                painter.circle_filled(
+                    egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
+                    4.0,
+                    self.palette.accent,
+                );
+            }
         }
 
         response
@@ -2615,6 +2719,40 @@ impl HiveApp {
                             self.palette.muted
                         },
                     );
+
+                    // Unread badge: "@n" in the danger colour when we were mentioned,
+                    // otherwise the count in the accent colour.
+                    let count = self.unread.get(&channel.id).copied().unwrap_or(0);
+                    let mentioned = self.mentions.get(&channel.id).copied().unwrap_or(0);
+
+                    if count > 0 {
+                        let label = if mentioned > 0 {
+                            format!("@{mentioned}")
+                        } else {
+                            count.to_string()
+                        };
+                        let fill = if mentioned > 0 {
+                            self.palette.danger
+                        } else {
+                            self.palette.accent
+                        };
+
+                        let galley = painter.layout_no_wrap(
+                            label,
+                            egui::FontId::proportional(10.5),
+                            self.palette.on_accent,
+                        );
+                        let size = galley.size() + egui::vec2(10.0, 2.0);
+                        let pill = egui::Rect::from_min_size(
+                            egui::pos2(
+                                inner.right() - size.x - 8.0,
+                                inner.center().y - size.y / 2.0,
+                            ),
+                            size,
+                        );
+                        painter.rect_filled(pill, size.y / 2.0, fill);
+                        painter.galley(pill.min + egui::vec2(5.0, 1.0), galley, self.palette.on_accent);
+                    }
 
                     if response.clicked() {
                         pick = Some(channel.clone());
