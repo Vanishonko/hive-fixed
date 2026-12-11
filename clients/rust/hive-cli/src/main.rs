@@ -228,15 +228,16 @@ async fn main() -> anyhow::Result<()> {
         "say" => {
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "say");
+            let selector = args.get(2).cloned().unwrap_or_default();
             let text = args
                 .iter()
-                .skip(2)
+                .skip(3)
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
 
-            if text.trim().is_empty() {
-                eprintln!("say needs a message: hive say <secret> <text>");
+            if selector.is_empty() || text.trim().is_empty() {
+                eprintln!("usage: hive say <secret> <channel name or id> <text>");
                 usage();
             }
 
@@ -252,12 +253,15 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let meta = rest.oldest(state.secret.meta_room(), 500).await?;
-            let channel = settings::channels_from_log_with(&state.secret, &meta, |row| {
+            let channels = settings::channels_from_log_with(&state.secret, &meta, |row| {
                 state.open(state.secret.meta_room(), row)
-            })?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("no channels in the settings log"))?;
+            })?;
+
+            let wanted = selector.trim_start_matches('#').to_lowercase();
+            let channel = channels
+                .into_iter()
+                .find(|c| c.id == selector || c.name.to_lowercase() == wanted)
+                .ok_or_else(|| anyhow::anyhow!("no channel called {selector:?} in this server"))?;
 
             let recent = rest.recent(&channel.room, 20).await?;
             let keyed = hive_core::session::channel_is_keyed(&recent);

@@ -11,6 +11,8 @@ mod theme;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, Color32, RichText};
+use hive_core::account;
+use hive_core::account_store;
 use hive_core::config::SupabaseConfig;
 use hive_core::crypto::ServerSecret;
 use hive_core::event::verify_event;
@@ -85,6 +87,12 @@ enum Msg {
     Posted,
     /// The lobby let us in: a server secret came back from a member.
     Joined(ServerSecret),
+    /// Signed in or signed up: the identity now comes from the account vault.
+    SignedIn {
+        username: String,
+        identity: Identity,
+        recovery: Option<String>,
+    },
     /// A settings write landed; reload from the log.
     Wrote,
     Failed(String),
@@ -110,6 +118,10 @@ struct HiveApp {
     // landing
     join_input: String,
     create_name: String,
+    account_user: String,
+    account_pass: String,
+    account_name: Option<String>,
+    recovery_code: Option<String>,
 
     // server
     // The secret is what create/join/paste gives us; the loaded state adds the key
@@ -159,6 +171,10 @@ impl HiveApp {
             screen: Screen::Land,
             join_input: String::new(),
             create_name: String::new(),
+            account_user: String::new(),
+            account_pass: String::new(),
+            account_name: None,
+            recovery_code: None,
             secret: None,
             server: None,
             server_name: None,
@@ -310,6 +326,136 @@ impl HiveApp {
 
             let msg = match result {
                 Ok(secret) => Msg::Joined(secret),
+                Err(e) => Msg::Failed(e.to_string()),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Sign in with an existing account.
+    fn sign_in(&mut self) {
+        self.error = None;
+        let username = self.account_user.trim().to_string();
+        let password = self.account_pass.clone();
+        if username.is_empty() || password.is_empty() {
+            self.error = Some("a username and a password, please".into());
+            return;
+        }
+
+        self.busy = true;
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+                let creds = account::derive(&username, &password)?;
+
+                let version = account::kdf_version(&rest, &creds.username).await?;
+                if version != 2 {
+                    return Err(hive_core::Error::Unsupported(format!(
+                        "this account uses the old kdf (version {version}); signing in with a \
+                         raw password is not supported yet"
+                    )));
+                }
+
+                let session = account::login(&rest, &creds).await?;
+
+                let record_value = account_store::get_data(&rest, &session.token, "vault")
+                    .await?
+                    .ok_or_else(|| {
+                        hive_core::Error::Crypto("this account has no vault record".into())
+                    })?;
+                let record: account::VaultRecord =
+                    serde_json::from_value(record_value).map_err(|e| {
+                        hive_core::Error::Crypto(format!("vault record is malformed: {e}"))
+                    })?;
+
+                let vault_key =
+                    account::unwrap_vault(&record, &creds.vault_key, account::VaultHalf::Password)
+                        .ok_or_else(|| {
+                            hive_core::Error::Crypto(
+                                "that password does not open this account's vault".into(),
+                            )
+                        })?;
+
+                let identity = match account_store::load_identity(
+                    &rest,
+                    &session.token,
+                    &vault_key,
+                )
+                .await?
+                {
+                    Some(id) => id,
+                    None => identity_store::load_or_create(&identity_store::default_path()),
+                };
+
+                identity_store::save(&identity_store::default_path(), &identity)
+                    .map_err(|e| hive_core::Error::Crypto(format!("could not save identity: {e}")))?;
+                let _ = identity_store::save_session(&session.token);
+
+                Ok::<_, hive_core::Error>((session.username, identity))
+            }
+            .await;
+
+            let msg = match result {
+                Ok((username, identity)) => Msg::SignedIn {
+                    username,
+                    identity,
+                    recovery: None,
+                },
+                Err(e) => Msg::Failed(e.to_string()),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Create an account, storing this device's identity in its vault.
+    fn sign_up(&mut self) {
+        self.error = None;
+        let username = self.account_user.trim().to_string();
+        let password = self.account_pass.clone();
+        if username.is_empty() || password.len() < 8 {
+            self.error = Some("pick a username and a password of at least 8 characters".into());
+            return;
+        }
+
+        self.busy = true;
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+
+                let creds = account::derive(&username, &password)?;
+                let code = account::new_recovery_code();
+                let recovery = account::derive_recovery(&creds.username, &code)?;
+
+                let vault_key = account::new_vault_key();
+                let record =
+                    account::wrap_vault(&vault_key, &creds.vault_key, &recovery.vault_key)?;
+
+                let session = account::signup_v2(&rest, &creds, &recovery, &record).await?;
+
+                let identity = identity_store::load_or_create(&identity_store::default_path());
+                account_store::save_identity(&rest, &session.token, &vault_key, &identity).await?;
+                let _ = identity_store::save_session(&session.token);
+
+                Ok::<_, hive_core::Error>((session.username, identity, code))
+            }
+            .await;
+
+            let msg = match result {
+                Ok((username, identity, code)) => Msg::SignedIn {
+                    username,
+                    identity,
+                    recovery: Some(code),
+                },
                 Err(e) => Msg::Failed(e.to_string()),
             };
             let _ = tx.send(msg);
@@ -656,6 +802,24 @@ impl eframe::App for HiveApp {
                     self.status = Some("connected".into());
                     self.error = None;
                 }
+                Msg::SignedIn {
+                    username,
+                    identity,
+                    recovery,
+                } => {
+                    self.identity = identity;
+                    self.account_name = Some(username.clone());
+                    self.recovery_code = recovery;
+                    self.account_pass.clear();
+                    self.status = Some(format!("signed in as {username}"));
+                    self.error = None;
+
+                    // The uid just changed, so anything already open was seen under
+                    // the old identity: reload rather than show a half-truth.
+                    if self.secret.is_some() {
+                        self.load_server();
+                    }
+                }
                 Msg::Joined(secret) => {
                     self.invite = Some(secret.fragment());
                     self.secret = Some(secret);
@@ -762,6 +926,85 @@ impl HiveApp {
                                 self.open_link();
                             }
                         });
+
+                    ui.add_space(16.0);
+
+                    egui::Frame::NONE
+                        .fill(BG_2)
+                        .stroke(egui::Stroke::new(1.0, LINE))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+
+                            label_small(ui, "ACCOUNT");
+                            ui.label(
+                                RichText::new(
+                                    "Without an account this device is the identity. With one, \
+                                     the key is in the vault and follows you.",
+                                )
+                                .small()
+                                .color(MUTED),
+                            );
+                            ui.add_space(6.0);
+
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.account_user)
+                                    .hint_text("username")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.account_pass)
+                                    .password(true)
+                                    .hint_text("password")
+                                    .desired_width(f32::INFINITY),
+                            );
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if primary(ui, "Sign in").clicked() {
+                                    self.sign_in();
+                                }
+                                if ui.button("Create account").clicked() {
+                                    self.sign_up();
+                                }
+                            });
+
+                            if let Some(name) = self.account_name.clone() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("signed in as {name}"))
+                                        .small()
+                                        .color(GOOD),
+                                );
+                            }
+                        });
+
+                    if let Some(code) = self.recovery_code.clone() {
+                        ui.add_space(14.0);
+                        egui::Frame::NONE
+                            .fill(BG_3)
+                            .stroke(egui::Stroke::new(1.0, ACCENT))
+                            .corner_radius(10)
+                            .inner_margin(egui::Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("write down your recovery code")
+                                        .small()
+                                        .color(ACCENT),
+                                );
+                                ui.label(RichText::new(&code).size(20.0).strong());
+                                ui.label(
+                                    RichText::new(
+                                        "It is shown once, and it is the only way back in if \
+                                         the password is lost.",
+                                    )
+                                    .small()
+                                    .color(MUTED),
+                                );
+                            });
+                    }
 
                     if let Some(e) = self.error.clone() {
                         ui.add_space(10.0);

@@ -16,6 +16,7 @@ pub const MUTED: Color32 = Color32::from_rgb(0x9a, 0x8f, 0x7d);
 pub const ACCENT: Color32 = Color32::from_rgb(0xd8, 0xa6, 0x48);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x15, 0x10);
 pub const DANGER: Color32 = Color32::from_rgb(0xe0, 0x7a, 0x6a);
+pub const GOOD: Color32 = Color32::from_rgb(0x8f, 0xc9, 0x8a);
 pub const LINK: Color32 = Color32::from_rgb(0x8f, 0xb6, 0xe0);
 
 /// Install the palette and the type scale.
