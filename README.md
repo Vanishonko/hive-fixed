@@ -49,6 +49,22 @@ $ hive tail <secret>
 That is not parity — it is the core only. `docs/map/features.md` says what a
 fuller build would add back and what it would cost.
 
+### Benchmarks
+
+Same machine, same work, 1,000 messages — seal (sign + AES-GCM encrypt) then
+open (decrypt + ECDSA verify + freshness check):
+
+| workload | Rust (`hive bench`) | browser modules (`tools/bench-web.mjs`) |
+|---|---|---|
+| seal | 0.105 ms/msg — 9,519/s | 0.128 ms/msg — 7,811/s |
+| open + verify | 0.172 ms/msg — 5,827/s | 0.247 ms/msg — 4,042/s |
+
+Rust is about 1.2× faster sealing and 1.4× faster verifying. Both numbers are two
+orders of magnitude beyond what a chat client needs, so **crypto is not where the
+performance argument lives** — startup, memory, and upstream's full-log re-render
+are. A client that verified 4,000 messages a second would still feel slow if it
+rebuilt the channel on every reaction.
+
 ### What works
 
 - Key derivation byte-identical to upstream (HKDF-SHA256, zero salt, versioned labels)

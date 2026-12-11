@@ -40,8 +40,16 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-fn limit_arg(raw: Option<&String>, fallback: u32) -> u32 {
-    match raw {
+/// Build the backend client.
+///
+/// Only commands that talk to the network call this, so `bench` runs with no
+/// configuration at all — a benchmark that needs a database to start is not a
+/// benchmark.
+fn api() -> anyhow::Result<Rest> {
+    Ok(Rest::new(SupabaseConfig::from_env()?)?)
+}
+
+fn limit_arg(raw: Option<&String>, fallback: u32) -> u32 {    match raw {
         None => fallback,
         Some(v) => v.parse::<u32>().unwrap_or_else(|_| {
             eprintln!("limit must be a number, got {v:?}");
@@ -73,11 +81,9 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else { usage() };
 
-    let cfg = SupabaseConfig::from_env()?;
-    let rest = Rest::new(cfg)?;
-
     match cmd.as_str() {
         "probe" => {
+            let rest = api()?;
             println!("backend: {}", rest.config().url);
             match rest.probe().await? {
                 None => println!("reachable, but the table is empty"),
@@ -92,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         "create" => {
+            let rest = api()?;
             let text = args
                 .get(1)
                 .cloned()
@@ -147,6 +154,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         "channels" => {
+            let rest = api()?;
             let fragment = secret_arg(&args, 1, "channels");
             let server = ServerSecret::from_fragment(&fragment)?;
 
@@ -164,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         "tail" => {
+            let rest = api()?;
             let fragment = secret_arg(&args, 1, "tail");
             let server = ServerSecret::from_fragment(&fragment)?;
             let limit = limit_arg(args.get(3), 20);
@@ -233,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         "recent" => {
+            let rest = api()?;
             let Some(room) = args.get(1) else {
                 eprintln!("recent needs a room id");
                 usage()
@@ -250,6 +260,71 @@ async fn main() -> anyhow::Result<()> {
                     if row.is_plaintext() { "plaintext" } else { "sealed" }
                 );
             }
+        }
+
+        "bench" => {
+            use std::time::Instant;
+
+            let n = limit_arg(args.get(1), 1000);
+            let server = ServerSecret::generate()?;
+            let identity = Identity::generate();
+            let room = server.room_for("bench");
+            let now = chrono::Utc::now().timestamp_millis();
+
+            // Sealing: sign, encrypt.
+            let t0 = Instant::now();
+            let mut sealed = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                sealed.push(new_message(
+                    &server,
+                    &identity,
+                    &room,
+                    &format!("message {i} with a little bit of text"),
+                    now,
+                )?);
+            }
+            let seal = t0.elapsed();
+
+            let rows: Vec<hive_core::model::Row> = sealed
+                .iter()
+                .enumerate()
+                .map(|(i, s)| hive_core::model::Row {
+                    id: i as i64 + 1,
+                    server: server.id().to_string(),
+                    room: room.clone(),
+                    iv: s.iv.clone(),
+                    ct: s.ct.clone(),
+                    created_at: chrono::Utc::now(),
+                })
+                .collect();
+
+            // Opening: decrypt, parse, verify the signature, check freshness.
+            let t1 = Instant::now();
+            let mut ok = 0usize;
+            for row in &rows {
+                let event = open_row(&server, &room, row)?;
+                verify_event(&event, server.id(), &room, row.created_at)?;
+                ok += 1;
+            }
+            let open = t1.elapsed();
+
+            let per = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / f64::from(n);
+            let rate = |d: std::time::Duration| f64::from(n) / d.as_secs_f64();
+
+            println!("rust, {n} messages");
+            println!(
+                "  seal (sign+encrypt)  {:>8.2} ms total  {:>7.3} ms/msg  {:>8.0}/s",
+                seal.as_secs_f64() * 1000.0,
+                per(seal),
+                rate(seal)
+            );
+            println!(
+                "  open (decrypt+verify) {:>7.2} ms total  {:>7.3} ms/msg  {:>8.0}/s",
+                open.as_secs_f64() * 1000.0,
+                per(open),
+                rate(open)
+            );
+            println!("  verified {ok}/{n}");
         }
 
         "-h" | "--help" | "help" => usage(),
