@@ -19,6 +19,7 @@ pub mod account;
 pub mod account_store;
 pub mod actions;
 pub mod canon;
+pub mod chankeys;
 pub mod config;
 pub mod crypto;
 pub mod error;

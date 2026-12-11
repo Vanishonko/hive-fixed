@@ -341,6 +341,103 @@ async fn main() -> anyhow::Result<()> {
             println!("posted {} on #{target} as row {}", cmd, row.id);
         }
 
+        "chankeys" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "chankeys");
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+
+            let members = hive_core::chankeys::roster(&meta, &state);
+            let addressable = members.iter().filter(|m| m.addressable()).count();
+            println!(
+                "roster: {} member(s), {addressable} addressable (have an ECDH key)",
+                members.len()
+            );
+            for m in &members {
+                println!(
+                    "  {:<10} {:<20} ek={} bot={}",
+                    &m.uid[..m.uid.len().min(8)],
+                    if m.name.is_empty() { "-" } else { &m.name },
+                    if m.ek.is_some() { "yes" } else { "no" },
+                    m.bot
+                );
+            }
+
+            let channels = settings::channels_from_log_with(&state.secret, &meta, |row| {
+                state.open(state.secret.meta_room(), row)
+            })?;
+
+            println!();
+            for c in &channels {
+                let rows = rest.recent(&c.room, 50).await?;
+                let keyed = hive_core::session::channel_is_keyed(&rows);
+                let restricted = hive_core::chankeys::is_restricted(&meta, &state, &c.id);
+                let held = state.ring.channel_current(&c.id).map(|(v, _)| v);
+
+                println!(
+                    "#{}: channel-keyed={keyed} held={} restricted={restricted}",
+                    c.name,
+                    match held {
+                        Some(v) => format!("v{v}"),
+                        None => "-".into(),
+                    }
+                );
+            }
+        }
+
+        "grant" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "grant");
+            let selector = args.get(2).cloned().unwrap_or_else(|| "general".into());
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+            let channel = channel_for(&rest, &state, &selector).await?;
+
+            let Some((version, key)) = state.ring.channel_current(&channel.id) else {
+                anyhow::bail!(
+                    "this device does not hold a channel key for #{}, so it has nothing to grant",
+                    channel.name
+                );
+            };
+
+            let members = hive_core::chankeys::roster(&meta, &state);
+            let restricted = hive_core::chankeys::is_restricted(&meta, &state, &channel.id);
+            let recipients: Vec<_> = hive_core::chankeys::recipients(&members, restricted)?
+                .into_iter()
+                .filter(|(uid, _)| uid != &identity.uid())
+                .collect();
+
+            if recipients.is_empty() {
+                println!("nobody to grant v{version} of #{} to", channel.name);
+                return Ok(());
+            }
+
+            let events = hive_core::chankeys::issue_grant(
+                &state,
+                &identity,
+                &channel.id,
+                version,
+                &key,
+                &recipients,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+
+            for event in &events {
+                state.post(&rest, state.secret.meta_room(), event).await?;
+            }
+
+            println!(
+                "granted #{} key v{version} to {} member(s) in {} row(s)",
+                channel.name,
+                recipients.len(),
+                events.len()
+            );
+        }
+
         "say" => {
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "say");
