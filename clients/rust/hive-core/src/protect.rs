@@ -195,7 +195,13 @@ pub async fn rotate(
     members: &[(String, Vec<u8>)],
     exclude: &[String],
 ) -> Result<u32> {
-    let current = ring.current.max(1);
+    // The database is the authority on the epoch, not this client's key ring. A
+    // device whose key event was lost (or which joined mid-rotation) can be one or
+    // more versions behind; rotating from a stale base is what produces "someone
+    // else just made a new one" and leaves the server half-keyed.
+    let info = rest.server_info(&server.keys.pid).await?;
+    let db_epoch = info.epoch;
+    let current = db_epoch.max(ring.current.max(1));
     let next = current + 1;
 
     let manage = ring
@@ -226,18 +232,21 @@ pub async fn rotate(
     .await?;
 
     // The previous key sealed under the new one, so a member who joins later can
-    // walk back through the chain (upstream `hive/prev`).
-    let previous_key = ring
-        .key(current)
-        .map(|k| b64u(k))
-        .unwrap_or_default();
+    // walk back through the chain (upstream `hive/prev`). When this device is
+    // repairing a half-rotated server it does not hold the previous version, and
+    // then there is nothing honest to seal — the field is omitted rather than filled
+    // with an empty key that would unlock nothing.
+    let previous_key = ring.key(current).map(|k| b64u(k));
     let prev_aad = format!("hive/prev|{}|{}", server.id(), next);
-    let prev = crate::crypto::seal(
-        &new_key,
-        &prev_aad,
-        &serde_json::to_vec(&json!({ "k": previous_key }))?,
-        false,
-    )?;
+    let prev = match &previous_key {
+        Some(previous) => Some(crate::crypto::seal(
+            &new_key,
+            &prev_aad,
+            &serde_json::to_vec(&json!({ "k": previous }))?,
+            false,
+        )?),
+        None => None,
+    };
 
     let recipients = reachable(members, identity, exclude);
 
@@ -258,10 +267,9 @@ pub async fn rotate(
     obj.insert("epk".into(), json!(wraps.epk));
     obj.insert("w".into(), Value::Array(wraps.w));
     obj.insert("kid".into(), json!(key_id(&new_key_b64)));
-    obj.insert(
-        "prev".into(),
-        json!({ "iv": prev.iv, "ct": prev.ct }),
-    );
+    if let Some(prev) = prev {
+        obj.insert("prev".into(), json!({ "iv": prev.iv, "ct": prev.ct }));
+    }
 
     let event = new_key_event(
         &server.keys.kx,
