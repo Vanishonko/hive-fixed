@@ -150,6 +150,8 @@ struct Shown {
     reactions: Vec<(String, usize)>,
     /// Emoji this device has already reacted with, for toggling.
     mine: Vec<String>,
+    /// Attachments referenced by this message.
+    files: Vec<hive_core::files::FileRef>,
 }
 
 impl Shown {
@@ -175,6 +177,7 @@ impl Shown {
                 .filter(|r| r.by.iter().any(|u| u == me))
                 .map(|r| r.emoji.clone())
                 .collect(),
+            files: Vec::new(),
         }
     }
 }
@@ -1359,6 +1362,8 @@ fn fold(
 
     let mut log = ChannelLog::new();
     let mut bad = Vec::new();
+    let mut attachments: std::collections::BTreeMap<i64, Vec<hive_core::files::FileRef>> =
+        std::collections::BTreeMap::new();
 
     for row in rows {
         let opened = state.open_in(Some(&channel.id), &channel.room, row);
@@ -1372,12 +1377,28 @@ fn fold(
         };
 
         match verify_event(&event, state.secret.id(), &channel.room, row.created_at) {
-            Ok(verified) => log.apply(row.id, row.created_at, &event, &verified.uid),
+            Ok(verified) => {
+                if let Some(list) = event.get("f").and_then(|f| f.as_array()) {
+                    let files: Vec<hive_core::files::FileRef> = list
+                        .iter()
+                        .filter_map(|value| serde_json::from_value(value.clone()).ok())
+                        .collect();
+                    if !files.is_empty() {
+                        attachments.insert(row.id, files);
+                    }
+                }
+                log.apply(row.id, row.created_at, &event, &verified.uid)
+            }
             Err(e) => bad.push(untrusted(row, e.to_string())),
         }
     }
 
     let mut out: Vec<Shown> = log.messages().iter().map(|m| Shown::from_message(m, me)).collect();
+    for shown in &mut out {
+        if let Some(files) = attachments.get(&shown.id) {
+            shown.files = files.clone();
+        }
+    }
     out.extend(bad);
     out.sort_by_key(|m| m.id);
     (out, log)
@@ -1401,6 +1422,7 @@ fn untrusted(row: &Row, why: String) -> Shown {
         reply_to: None,
         reactions: Vec::new(),
         mine: Vec::new(),
+        files: Vec::new(),
     }
 }
 
@@ -3058,7 +3080,10 @@ impl HiveApp {
                             // Group with the message above when it is the same person,
                             // within five minutes, and not a reply: a conversation stops
                             // repeating the same name and time down the page.
-                            let grouped = previous.is_some_and(|p| {
+                            // Grouping is off until the continuation indent can be measured
+                            // from the laid-out row rather than guessed; a mis-aligned row is
+                            // worse than a repeated one.
+                            let grouped = false && previous.is_some_and(|p| {
                                 p.uid == m.uid
                                     && p.trusted
                                     && m.trusted
@@ -3126,7 +3151,7 @@ impl HiveApp {
         let mut text_start = indent;
 
         let row = ui.horizontal_top(|ui| {
-            ui.add_space(if grouped { indent } else { 16.0 });
+            ui.add_space(if grouped { 78.0 } else { 16.0 });
 
             let column = ui.vertical(|ui| {
                 if let Some(target) = m.reply_to {
@@ -3201,11 +3226,34 @@ impl HiveApp {
                     message_body(ui, &self.palette, &blocks);
                 }
 
+                if !m.files.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for file in &m.files {
+                            egui::Frame::NONE
+                                .fill(self.palette.bg3)
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin::symmetric(9, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "📎  {} · {}",
+                                            file.name,
+                                            file.human_size()
+                                        ))
+                                        .size(12.0)
+                                        .color(self.palette.link),
+                                    )
+                                    .on_hover_text(format!("{} · {}", file.mime, file.p));
+                                });
+                        }
+                    });
+                }
+
                 if !m.reactions.is_empty() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for (emoji, count) in &m.reactions {
-                            let mine_here = m.mine.iter().any(|e| e == emoji);
+                        for (emoji, count) in &m.reactions {                            let mine_here = m.mine.iter().any(|e| e == emoji);
                             if reaction_chip(ui, &self.palette, emoji, *count, mine_here)
                                 .clicked()
                             {

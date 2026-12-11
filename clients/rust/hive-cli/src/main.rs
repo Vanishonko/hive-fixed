@@ -54,6 +54,31 @@ fn usage() -> ! {
 /// Only commands that talk to the network call this, so `bench` runs with no
 /// configuration at all — a benchmark that needs a database to start is not a
 /// benchmark.
+/// Best-effort MIME from a file name. Attachments are ciphertext, so this is only
+/// advice for the receiving UI.
+fn guess_mime(name: &str) -> String {
+    let extension = std::path::Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
 /// Where a started-but-unconfirmed key rotation is journaled.
 fn journal_path() -> std::path::PathBuf {
     let mut path = identity_store::default_path();
@@ -661,6 +686,145 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Err(e) => println!("#{}  unreadable: {e}", row.id),
                 }
+            }
+        }
+
+        "send-file" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "send-file");
+            let selector = args.get(2).cloned().unwrap_or_default();
+            let file_path = args
+                .get(3)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: hive send-file <secret> <channel> <path> [caption]"))?;
+            let caption = args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ");
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let channel = channel_for(&rest, &state, &selector).await?;
+
+            let bytes = std::fs::read(&file_path)?;
+            let size = bytes.len() as u64;
+
+            if hive_core::files::needs_big(size) {
+                anyhow::bail!(
+                    "{} is {} — over the {} this client uploads. Big files need the trusted \
+                     tier, which is not implemented yet.",
+                    file_path,
+                    hive_core::files::human_size(size),
+                    hive_core::files::human_size(hive_core::files::MAX_FILE)
+                );
+            }
+
+            let name = std::path::Path::new(&file_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let mime = guess_mime(&name);
+
+            let recent = rest.recent(&channel.room, 20).await?;
+            let keyed = hive_core::session::channel_is_keyed(&recent);
+
+            // A file is encrypted exactly when its message row would be: a protected
+            // server (epoch above 0) or a channel with its own key. Otherwise the
+            // server itself is not protected and bytes are stored as-is.
+            let encrypted = state.epoch() > 0 || keyed;
+
+            let path = hive_core::files::random_path(state.secret.id());
+
+            let (iv, payload, content_type) = if encrypted {
+                let (iv, ciphertext) =
+                    hive_core::files::seal_file(&state, Some(&channel.id), &path, &bytes)?;
+                (Some(iv), ciphertext, "application/octet-stream")
+            } else {
+                (None, bytes.clone(), mime.as_str())
+            };
+
+            rest.upload_object(hive_core::files::BUCKET, &path, payload, content_type)
+                .await?;
+
+            let reference = hive_core::files::FileRef {
+                p: path,
+                name,
+                mime,
+                size,
+                iv,
+                b: None,
+            };
+
+            let mut payload = hive_core::actions::message_payload(caption.trim(), None);
+            payload.insert("f".into(), serde_json::json!([reference]));
+
+            let sealed = state.seal_action(
+                &identity,
+                &channel,
+                payload,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            let row = state.post(&rest, &channel.room, &sealed).await?;
+
+            println!(
+                "uploaded {} ({}) and posted row {}",
+                hive_core::files::human_size(size),
+                if encrypted { "sealed" } else { "plaintext channel" },
+                row.id
+            );
+        }
+
+        "get-file" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "get-file");
+            let selector = args.get(2).cloned().unwrap_or_default();
+            let row_id: i64 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("usage: hive get-file <secret> <channel> <row id> [dir]"))?;
+            let out_dir = args.get(4).cloned().unwrap_or_else(|| ".".to_string());
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let channel = channel_for(&rest, &state, &selector).await?;
+
+            let rows = rest.recent(&channel.room, 200).await?;
+            let row = rows
+                .iter()
+                .find(|r| r.id == row_id)
+                .ok_or_else(|| anyhow::anyhow!("no row {row_id} in #{}", channel.name))?;
+
+            let event = state.open_in(Some(&channel.id), &channel.room, row)?;
+            let list = event
+                .get("f")
+                .and_then(|f| f.as_array())
+                .ok_or_else(|| anyhow::anyhow!("row {row_id} has no attachments"))?;
+
+            for entry in list {
+                let reference: hive_core::files::FileRef = serde_json::from_value(entry.clone())?;
+
+                let bytes = rest
+                    .download_object(reference.bucket(), &reference.p)
+                    .await?;
+
+                let plain = match &reference.iv {
+                    Some(iv) => hive_core::files::open_file(
+                        &state,
+                        Some(&channel.id),
+                        &reference.p,
+                        iv,
+                        &bytes,
+                    )?,
+                    None => bytes,
+                };
+
+                let safe = std::path::Path::new(&reference.name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "attachment".into());
+                let target = std::path::Path::new(&out_dir).join(format!("{row_id}-{safe}"));
+
+                std::fs::write(&target, &plain)?;
+                println!("wrote {} ({})", target.display(), hive_core::files::human_size(plain.len() as u64));
             }
         }
 

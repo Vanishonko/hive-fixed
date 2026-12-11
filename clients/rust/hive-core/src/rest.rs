@@ -34,6 +34,67 @@ impl Rest {
         Ok(Self { cfg, http })
     }
 
+    /// Upload sealed bytes to a public storage bucket (insert only, `x-upsert: false`).
+    ///
+    /// The object is ciphertext: the name is a random path inside a folder named after
+    /// the server, and the plaintext never leaves this process. Uploads are refused by
+    /// storage when the object already exists, which is why the path is random.
+    pub async fn upload_object(
+        &self,
+        bucket: &str,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<()> {
+        let url = format!("{}/storage/v1/object/{bucket}/{path}", self.cfg.url);
+
+        let resp = self
+            .http
+            .post(url)
+            .header("apikey", &self.cfg.anon_key)
+            .header("Authorization", format!("Bearer {}", self.cfg.anon_key))
+            .header("x-upsert", "false")
+            .header("Content-Type", content_type)
+            .body(bytes)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+
+        let body = resp.text().await.unwrap_or_default();
+        let friendly = if status.as_u16() == 404 || body.contains("bucket") {
+            "file storage is not set up on this server (run setup-storage.sql)".to_string()
+        } else {
+            body
+        };
+
+        Err(Error::Backend {
+            status: status.as_u16(),
+            body: friendly,
+        })
+    }
+
+    /// Download a public storage object. Both buckets are public by design; the bytes
+    /// are ciphertext, so a public read does not expose anything.
+    pub async fn download_object(&self, bucket: &str, path: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/storage/v1/object/public/{bucket}/{path}", self.cfg.url);
+
+        let resp = self.http.get(url).send().await?;
+        let status = resp.status();
+
+        if !status.is_success() {
+            return Err(Error::Backend {
+                status: status.as_u16(),
+                body: format!("could not download {bucket}/{path}"),
+            });
+        }
+
+        Ok(resp.bytes().await?.to_vec())
+    }
+
     pub fn config(&self) -> &SupabaseConfig {
         &self.cfg
     }
