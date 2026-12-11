@@ -106,6 +106,14 @@ impl Shown {
     }
 }
 
+/// Which panel the first screen is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LandingTab {
+    SignIn,
+    Create,
+    Server,
+}
+
 enum UiAction {
     React(i64, String, bool),
     Reply(i64),
@@ -133,6 +141,7 @@ enum Msg {
     SignedIn {
         username: String,
         identity: Identity,
+        servers: Vec<hive_core::account_store::ServerEntry>,
         recovery: Option<String>,
     },
     /// A realtime subscription is live.
@@ -160,12 +169,15 @@ struct HiveApp {
     screen: Screen,
 
     // landing
+    landing_tab: LandingTab,
     join_input: String,
     create_name: String,
     account_user: String,
     account_pass: String,
     account_name: Option<String>,
     recovery_code: Option<String>,
+    /// Servers this device knows, so they can be reopened without a secret.
+    known: Vec<hive_core::account_store::ServerEntry>,
 
     // server
     // The secret is what create/join/paste gives us; the loaded state adds the key
@@ -228,12 +240,14 @@ impl HiveApp {
             config,
             identity: load_or_create_identity(),
             screen: Screen::Land,
+            landing_tab: LandingTab::SignIn,
             join_input: String::new(),
             create_name: String::new(),
             account_user: String::new(),
             account_pass: String::new(),
             account_name: None,
             recovery_code: None,
+            known: load_known_servers(),
             secret: None,
             server: None,
             server_name: None,
@@ -415,11 +429,19 @@ impl HiveApp {
         let config = self.config.clone();
 
         self.runtime.spawn(async move {
+            // Each step is labelled: "it didn't work" is useless, "opening the
+            // vault: wrong password" is actionable.
+            let step = |name: &str, e: hive_core::Error| {
+                hive_core::Error::Unsupported(format!("{name}: {e}"))
+            };
+
             let result = async {
                 let rest = Rest::new(config)?;
                 let creds = account::derive(&username, &password)?;
 
-                let version = account::kdf_version(&rest, &creds.username).await?;
+                let version = account::kdf_version(&rest, &creds.username)
+                    .await
+                    .map_err(|e| step("checking the account", e))?;
                 if version != 2 {
                     return Err(hive_core::Error::Unsupported(format!(
                         "this account uses the old kdf (version {version}); signing in with a \
@@ -427,12 +449,17 @@ impl HiveApp {
                     )));
                 }
 
-                let session = account::login(&rest, &creds).await?;
+                let session = account::login(&rest, &creds)
+                    .await
+                    .map_err(|e| step("signing in", e))?;
 
                 let record_value = account_store::get_data(&rest, &session.token, "vault")
-                    .await?
+                    .await
+                    .map_err(|e| step("reading the vault", e))?
                     .ok_or_else(|| {
-                        hive_core::Error::Crypto("this account has no vault record".into())
+                        hive_core::Error::Crypto(
+                            "this account has no vault record stored".into(),
+                        )
                     })?;
                 let record: account::VaultRecord =
                     serde_json::from_value(record_value).map_err(|e| {
@@ -443,7 +470,7 @@ impl HiveApp {
                     account::unwrap_vault(&record, &creds.vault_key, account::VaultHalf::Password)
                         .ok_or_else(|| {
                             hive_core::Error::Crypto(
-                                "that password does not open this account's vault".into(),
+                                "opening the vault: that password does not fit it".into(),
                             )
                         })?;
 
@@ -452,24 +479,32 @@ impl HiveApp {
                     &session.token,
                     &vault_key,
                 )
-                .await?
+                .await
+                .map_err(|e| step("restoring the identity", e))?
                 {
                     Some(id) => id,
                     None => identity_store::load_or_create(&identity_store::default_path()),
                 };
 
-                identity_store::save(&identity_store::default_path(), &identity)
-                    .map_err(|e| hive_core::Error::Crypto(format!("could not save identity: {e}")))?;
+                // The server list is the other half of "signing in": without it the
+                // account opens and looks empty.
+                let servers = account_store::load_servers(&rest, &session.token, &vault_key)
+                    .await
+                    .map_err(|e| step("reading the server list", e))?
+                    .unwrap_or_default();
+
+                identity_store::save(&identity_store::default_path(), &identity).ok();
                 let _ = identity_store::save_session(&session.token);
 
-                Ok::<_, hive_core::Error>((session.username, identity))
+                Ok::<_, hive_core::Error>((session.username, identity, servers))
             }
             .await;
 
             let msg = match result {
-                Ok((username, identity)) => Msg::SignedIn {
+                Ok((username, identity, servers)) => Msg::SignedIn {
                     username,
                     identity,
+                    servers,
                     recovery: None,
                 },
                 Err(e) => Msg::Failed(e.to_string()),
@@ -520,6 +555,7 @@ impl HiveApp {
                 Ok((username, identity, code)) => Msg::SignedIn {
                     username,
                     identity,
+                    servers: Vec::new(),
                     recovery: Some(code),
                 },
                 Err(e) => Msg::Failed(e.to_string()),
@@ -527,6 +563,45 @@ impl HiveApp {
             let _ = tx.send(msg);
             ctx.request_repaint();
         });
+    }
+
+    /// Add servers to the known list, keeping one entry per secret.
+    fn merge_known(&mut self, servers: Vec<hive_core::account_store::ServerEntry>) -> usize {
+        let mut added = 0;
+
+        for entry in servers {
+            if entry.secret.is_empty() {
+                continue;
+            }
+
+            match self.known.iter_mut().find(|k| k.secret == entry.secret) {
+                Some(existing) => existing.name = entry.name,
+                None => {
+                    self.known.push(entry);
+                    added += 1;
+                }
+            }
+        }
+
+        if added > 0 {
+            save_known_servers(&self.known);
+        }
+        added
+    }
+
+    /// Remember the server that just loaded, so it can be reopened later.
+    fn remember_server(&mut self, name: &str, secret: &str) {
+        let entry = hive_core::account_store::ServerEntry {
+            name: name.to_string(),
+            secret: secret.to_string(),
+        };
+
+        match self.known.iter_mut().find(|k| k.secret == entry.secret) {
+            Some(existing) => existing.name = entry.name,
+            None => self.known.push(entry),
+        }
+
+        save_known_servers(&self.known);
     }
 
     /// Replay the settings log and read the first channel.
@@ -854,6 +929,28 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
+/// Where the known-server list lives, beside the identity.
+fn known_servers_path() -> std::path::PathBuf {
+    identity_store::default_path().with_file_name("servers.json")
+}
+
+fn load_known_servers() -> Vec<hive_core::account_store::ServerEntry> {
+    std::fs::read_to_string(known_servers_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_known_servers(list: &[hive_core::account_store::ServerEntry]) {
+    let path = known_servers_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
 /// The chosen theme name, stored beside the identity.
 fn theme_path() -> std::path::PathBuf {
     identity_store::default_path().with_file_name("theme")
@@ -887,6 +984,130 @@ fn load_or_create_identity() -> Identity {
 }
 
 // ---------------------------------------------------------------- widgets
+
+/// Draw one parsed inline run with its style.
+fn inline_text(ui: &mut egui::Ui, palette: &Palette, inline: &hive_core::format::Inline, muted: bool) {
+    use hive_core::format::Inline;
+
+    let text = match inline {
+        Inline::Text(t)
+        | Inline::Bold(t)
+        | Inline::Italic(t)
+        | Inline::Strike(t)
+        | Inline::Code(t)
+        | Inline::Spoiler(t)
+        | Inline::Link(t)
+        | Inline::Mention(t) => t,
+    };
+
+    let mut rich = RichText::new(text).color(if muted { palette.muted } else { palette.text });
+
+    rich = match inline {
+        Inline::Bold(_) => rich.strong(),
+        Inline::Italic(_) => rich.italics(),
+        Inline::Strike(_) => rich.strikethrough(),
+        Inline::Code(_) => rich.monospace().background_color(palette.bg3),
+        // A spoiler is painted out until the reader points at it: same colour as
+        // its own background, revealed by the hover tooltip below.
+        Inline::Spoiler(_) => rich.background_color(palette.muted).color(palette.bg3),
+        Inline::Link(_) => rich.color(palette.link).underline(),
+        Inline::Mention(_) => rich.color(palette.accent),
+        Inline::Text(_) => rich,
+    };
+
+    ui.label(rich);
+}
+
+/// Draw a whole message body: paragraphs, code, quotes, lists.
+fn message_body(ui: &mut egui::Ui, palette: &Palette, blocks: &[hive_core::format::Block]) {
+    use hive_core::format::Block;
+
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) => {
+                ui.horizontal_wrapped(|ui| {
+                    for inline in inlines {
+                        inline_text(ui, palette, inline, false);
+                    }
+                });
+            }
+            Block::Heading(inlines) => {
+                ui.horizontal_wrapped(|ui| {
+                    for inline in inlines {
+                        let text = match inline {
+                            hive_core::format::Inline::Text(t)
+                            | hive_core::format::Inline::Bold(t) => t.clone(),
+                            other => format!("{other:?}"),
+                        };
+                        ui.label(RichText::new(text).strong().size(17.0).color(palette.text));
+                    }
+                });
+            }
+            Block::Quote(inlines) => {
+                egui::Frame::NONE
+                    .fill(palette.bg3)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("▏").color(palette.accent));
+                            for inline in inlines {
+                                inline_text(ui, palette, inline, true);
+                            }
+                        });
+                    });
+            }
+            Block::Code { text, lang } => {
+                egui::Frame::NONE
+                    .fill(palette.bg3)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        if let Some(lang) = lang {
+                            ui.label(RichText::new(lang).small().color(palette.muted));
+                        }
+                        ui.label(RichText::new(text).monospace().color(palette.text));
+                    });
+            }
+            Block::List { ordered, items } => {
+                for (index, item) in items.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        let marker = if *ordered {
+                            format!("{}.", index + 1)
+                        } else {
+                            "•".to_string()
+                        };
+                        ui.label(RichText::new(marker).color(palette.muted));
+                        for inline in item {
+                            inline_text(ui, palette, inline, false);
+                        }
+                    });
+                }
+            }
+            Block::Greentext(inlines) => {
+                ui.horizontal_wrapped(|ui| {
+                    for inline in inlines {
+                        inline_text(ui, palette, inline, false);
+                    }
+                });
+            }
+            Block::GtLine { msg_id, rest } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!(">>{msg_id}")).color(palette.link));
+                    for inline in rest {
+                        inline_text(ui, palette, inline, false);
+                    }
+                });
+            }
+            Block::Subtext(inlines) => {
+                ui.horizontal_wrapped(|ui| {
+                    for inline in inlines {
+                        inline_text(ui, palette, inline, true);
+                    }
+                });
+            }
+        }
+    }
+}
 
 /// The app's primary button: accent fill, contrasting label.
 fn primary(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
@@ -935,6 +1156,15 @@ impl eframe::App for HiveApp {
                     self.status = Some("connected".into());
                     self.error = None;
 
+                    // A server that opened is a server worth reopening later.
+                    if let Some(secret) = self.secret.clone() {
+                        let name = self
+                            .server_name
+                            .clone()
+                            .unwrap_or_else(|| "server".to_string());
+                        self.remember_server(&name, &secret.fragment());
+                    }
+
                     // Live updates: one websocket per open server.
                     let config = self.config.clone();
                     let tx = self.tx.clone();
@@ -960,13 +1190,24 @@ impl eframe::App for HiveApp {
                 Msg::SignedIn {
                     username,
                     identity,
+                    servers,
                     recovery,
                 } => {
                     self.identity = identity;
                     self.account_name = Some(username.clone());
                     self.recovery_code = recovery;
                     self.account_pass.clear();
-                    self.status = Some(format!("signed in as {username}"));
+
+                    let added = self.merge_known(servers);
+                    self.status = Some(format!(
+                        "signed in as {username} · {} server(s){}",
+                        self.known.len(),
+                        if added > 0 {
+                            format!(" ({added} new)")
+                        } else {
+                            String::new()
+                        }
+                    ));
                     self.error = None;
 
                     // The uid just changed, so anything already open was seen under
@@ -1056,153 +1297,296 @@ impl HiveApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.palette.bg))
             .show(ui, |ui| {
-                ui.add_space((ui.available_height() * 0.12).max(16.0));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let width = ui.available_width();
+                        let content = width.min(900.0);
 
-                ui.vertical_centered(|ui| {
-                    ui.set_max_width(520.0);
-                    ui.label(RichText::new("Hive Lite").size(44.0).strong().color(self.palette.accent));
-                    ui.label(
-                        RichText::new("encrypted chat · the key is in the invite link")
-                            .color(self.palette.muted),
-                    );
+                        ui.add_space((ui.available_height() * 0.08).clamp(20.0, 56.0));
 
-                    ui.add_space(26.0);
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(((width - content) / 2.0).max(0.0));
 
-                    egui::Frame::NONE
-                        .fill(self.palette.bg2)
-                        .stroke(egui::Stroke::new(1.0, self.palette.line))
-                        .corner_radius(12)
-                        .inner_margin(egui::Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            let brand_w = 290.0;
+                            let card_w = (content - brand_w - 32.0).clamp(320.0, 560.0);
 
-                            label_small(ui, &self.palette, "CREATE A SERVER");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.create_name)
-                                    .hint_text("name it something")
-                                    .desired_width(f32::INFINITY),
+                            // ---- brand ----
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(brand_w, 440.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("Hive Lite")
+                                            .size(38.0)
+                                            .strong()
+                                            .color(self.palette.accent),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "encrypted chat, no server that can read it",
+                                        )
+                                        .color(self.palette.muted),
+                                    );
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Each server has a key that lives in its invite link. \
+                                             The backend stores opaque ids and ciphertext, \
+                                             nothing else.",
+                                        )
+                                        .small()
+                                        .color(self.palette.muted),
+                                    );
+                                    ui.add_space(26.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "device  {}",
+                                            short(&self.identity.uid(), 12)
+                                        ))
+                                        .small()
+                                        .monospace()
+                                        .color(self.palette.muted),
+                                    );
+                                },
                             );
-                            ui.add_space(6.0);
-                            if primary(ui, &self.palette, "Create").clicked() {
-                                self.create_server();
-                            }
 
-                            ui.add_space(20.0);
-                            label_small(ui, &self.palette, "OPEN AN INVITE");
-                            ui.horizontal(|ui| {
-                                let width = (ui.available_width() - 72.0).max(120.0);
-                                ui.add_sized(
-                                    [width, 26.0],
-                                    egui::TextEdit::singleline(&mut self.join_input)
-                                        .hint_text("#secret or a full invite link"),
-                                );
-                                // A real Paste button: Ctrl+V also works now that the
-                                // clipboard feature is on, but a button cannot be
-                                // defeated by a platform clipboard quirk.
-                                if ui.button("Paste").clicked() {
-                                    if let Some(text) = paste_clipboard() {
-                                        self.join_input = text.trim().to_string();
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                            if ui.button("Open").clicked() {
-                                self.open_link();
-                            }
+                            ui.add_space(32.0);
+
+                            // ---- card ----
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(card_w, 440.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .fill(self.palette.bg2)
+                                        .stroke(egui::Stroke::new(1.0, self.palette.line))
+                                        .corner_radius(14)
+                                        .inner_margin(egui::Margin::same(24))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.set_min_height(380.0);
+
+                                            self.landing_tabs(ui);
+                                            ui.add_space(20.0);
+
+                                            match self.landing_tab {
+                                                LandingTab::SignIn => self.landing_sign_in(ui),
+                                                LandingTab::Create => self.landing_create(ui),
+                                                LandingTab::Server => self.landing_server(ui),
+                                            }
+                                        });
+                                },
+                            );
                         });
 
-                    ui.add_space(16.0);
+                        ui.add_space(18.0);
 
-                    egui::Frame::NONE
-                        .fill(self.palette.bg2)
-                        .stroke(egui::Stroke::new(1.0, self.palette.line))
-                        .corner_radius(12)
-                        .inner_margin(egui::Margin::same(22))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-
-                            label_small(ui, &self.palette, "ACCOUNT");
-                            ui.label(
-                                RichText::new(
-                                    "Without an account this device is the identity. With one, \
-                                     the key is in the vault and follows you.",
-                                )
-                                .small()
-                                .color(self.palette.muted),
-                            );
-                            ui.add_space(6.0);
-
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.account_user)
-                                    .hint_text("username")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.account_pass)
-                                    .password(true)
-                                    .hint_text("password")
-                                    .desired_width(f32::INFINITY),
-                            );
-
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if primary(ui, &self.palette, "Sign in").clicked() {
-                                    self.sign_in();
-                                }
-                                if ui.button("Create account").clicked() {
-                                    self.sign_up();
-                                }
+                        if let Some(code) = self.recovery_code.clone() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(8.0);
+                                egui::Frame::NONE
+                                    .fill(self.palette.bg3)
+                                    .stroke(egui::Stroke::new(1.0, self.palette.accent))
+                                    .corner_radius(10)
+                                    .inner_margin(egui::Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("write down your recovery code")
+                                                .small()
+                                                .color(self.palette.accent),
+                                        );
+                                        ui.label(RichText::new(&code).size(20.0).strong());
+                                        ui.label(
+                                            RichText::new(
+                                                "Shown once. It is the only way back in if the \
+                                                 password is lost.",
+                                            )
+                                            .small()
+                                            .color(self.palette.muted),
+                                        );
+                                    });
                             });
+                        }
 
-                            if let Some(name) = self.account_name.clone() {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(format!("signed in as {name}"))
-                                        .small()
-                                        .color(self.palette.good),
-                                );
-                            }
-                        });
-
-                    if let Some(code) = self.recovery_code.clone() {
-                        ui.add_space(14.0);
-                        egui::Frame::NONE
-                            .fill(self.palette.bg3)
-                            .stroke(egui::Stroke::new(1.0, self.palette.accent))
-                            .corner_radius(10)
-                            .inner_margin(egui::Margin::same(16))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new("write down your recovery code")
-                                        .small()
-                                        .color(self.palette.accent),
-                                );
-                                ui.label(RichText::new(&code).size(20.0).strong());
-                                ui.label(
-                                    RichText::new(
-                                        "It is shown once, and it is the only way back in if \
-                                         the password is lost.",
-                                    )
-                                    .small()
-                                    .color(self.palette.muted),
-                                );
+                        if let Some(e) = self.error.clone() {
+                            ui.add_space(12.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(e).color(self.palette.danger));
                             });
-                    }
+                        }
 
-                    if let Some(e) = self.error.clone() {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(e).color(self.palette.danger));
-                    }
-
-                    ui.add_space(14.0);
-                    ui.label(
-                        RichText::new(format!("this device signs as {}", self.identity.uid()))
-                            .small()
-                            .color(self.palette.muted),
-                    );
-                });
+                        ui.add_space(28.0);
+                    });
             });
+    }
+
+    fn landing_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let tabs = [
+                (LandingTab::SignIn, "Sign in"),
+                (LandingTab::Create, "Create account"),
+                (LandingTab::Server, "A server"),
+            ];
+
+            for (tab, label) in tabs {
+                let selected = self.landing_tab == tab;
+                let button = egui::Button::new(RichText::new(label).color(if selected {
+                    self.palette.on_accent
+                } else {
+                    self.palette.text
+                }))
+                .fill(if selected {
+                    self.palette.accent
+                } else {
+                    self.palette.bg3
+                })
+                .min_size(egui::vec2(0.0, 30.0));
+
+                if ui.add(button).clicked() {
+                    self.landing_tab = tab;
+                }
+            }
+        });
+    }
+
+    fn landing_sign_in(&mut self, ui: &mut egui::Ui) {
+        label_small(ui, &self.palette, "USERNAME");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_user)
+                .hint_text("your hive username")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(14.0);
+
+        label_small(ui, &self.palette, "PASSWORD");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_pass)
+                .password(true)
+                .hint_text("your password")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(20.0);
+
+        if primary(ui, &self.palette, "Sign in").clicked() {
+            self.sign_in();
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(
+                "Your identity and server list come from the account vault. The password never \
+                 leaves this process.",
+            )
+            .small()
+            .color(self.palette.muted),
+        );
+    }
+
+    fn landing_create(&mut self, ui: &mut egui::Ui) {
+        label_small(ui, &self.palette, "USERNAME");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_user)
+                .hint_text("pick a username")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(14.0);
+
+        label_small(ui, &self.palette, "PASSWORD");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_pass)
+                .password(true)
+                .hint_text("at least 8 characters")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(20.0);
+
+        if primary(ui, &self.palette, "Create account").clicked() {
+            self.sign_up();
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(
+                "The key is derived here (PBKDF2, 600k rounds) and wrapped twice: once for the \
+                 password, once for a recovery code you are shown once.",
+            )
+            .small()
+            .color(self.palette.muted),
+        );
+    }
+
+    fn landing_server(&mut self, ui: &mut egui::Ui) {
+        label_small(ui, &self.palette, "OPEN AN INVITE");
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 76.0).max(120.0);
+            ui.add_sized(
+                [width, 28.0],
+                egui::TextEdit::singleline(&mut self.join_input)
+                    .hint_text("#secret or a full invite link"),
+            );
+            if ui.button("Paste").clicked() {
+                if let Some(text) = paste_clipboard() {
+                    self.join_input = text.trim().to_string();
+                }
+            }
+        });
+        ui.add_space(10.0);
+        if primary(ui, &self.palette, "Open").clicked() {
+            self.open_link();
+        }
+
+        ui.add_space(22.0);
+        ui.separator();
+        ui.add_space(18.0);
+
+        label_small(ui, &self.palette, "OR CREATE A SERVER");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.create_name)
+                .hint_text("name it something")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(10.0);
+        if ui.button("Create").clicked() {
+            self.create_server();
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(
+                "A new server starts unprotected: the invite link is the key. Protect it later \
+                 to make kicks and bans real.",
+            )
+            .small()
+            .color(self.palette.muted),
+        );
+
+        if !self.known.is_empty() {
+            ui.add_space(22.0);
+            ui.separator();
+            ui.add_space(16.0);
+            label_small(ui, &self.palette, "YOUR SERVERS");
+
+            let mut pick = None;
+            for server in &self.known {
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::new(format!("# {}", server.name))
+                            .fill(self.palette.bg3),
+                    )
+                    .clicked()
+                {
+                    pick = Some(server.secret.clone());
+                }
+            }
+
+            if let Some(secret) = pick {
+                self.join_input = secret;
+                self.open_link();
+            }
+        }
     }
 
     fn server_ui(&mut self, ui: &mut egui::Ui) {
@@ -1446,6 +1830,8 @@ impl HiveApp {
                                 );
                             }
 
+                            let blocks = hive_core::format::parse(&m.text);
+
                             let row = ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(&m.when).small().monospace().color(self.palette.muted),
@@ -1468,11 +1854,28 @@ impl HiveApp {
                                     ui.label(RichText::new("(edited)").small().color(self.palette.muted));
                                 }
 
-                                ui.label(
-                                    RichText::new(&m.text)
-                                        .color(if m.trusted { self.palette.text } else { self.palette.danger }),
-                                );
+                                if !m.trusted {
+                                    ui.label(RichText::new(&m.text).color(self.palette.danger));
+                                } else if let [hive_core::format::Block::Paragraph(inlines)] =
+                                    blocks.as_slice()
+                                {
+                                    for inline in inlines {
+                                        inline_text(ui, &self.palette, inline, false);
+                                    }
+                                }
                             });
+
+                            // Anything richer than a single paragraph gets its own
+                            // rows: code blocks, quotes, lists.
+                            if m.trusted
+                                && !blocks.is_empty()
+                                && !matches!(
+                                    blocks.as_slice(),
+                                    [hive_core::format::Block::Paragraph(_)]
+                                )
+                            {
+                                message_body(ui, &self.palette, &blocks);
+                            }
 
                             if !m.trusted {
                                 ui.label(

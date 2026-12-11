@@ -17,33 +17,83 @@
 //! other people have seen does not change) and an ECDH half is minted.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::crypto::unb64u;
 use crate::identity::Identity;
 
-/// `%APPDATA%\hive-rust\identity.b64` on Windows, `~/.config/hive-rust/identity.b64`
-/// elsewhere.
+/// The location chosen at startup, after probing which one is writable.
+static CHOSEN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the device identity lives, in preference order.
 ///
-/// `HIVE_IDENTITY` overrides the path. That matters for two real cases: a portable
-/// install on a USB stick, and any environment where the profile directory is not
-/// writable — without it the app silently mints a new device on every launch and
-/// every key wrapped to the old one is lost.
-pub fn default_path() -> PathBuf {
+/// Writing to the profile directory can fail for reasons that have nothing to do
+/// with this app: a locked-down `%APPDATA%`, Controlled Folder Access, a portable
+/// install on a read-only stick. A chat client that cannot remember its key is
+/// broken, so the path is probed and the first writable candidate wins:
+///
+/// 1. `HIVE_IDENTITY`, if set — explicit always wins
+/// 2. `%APPDATA%\hive-rust\identity.b64`
+/// 3. `%LOCALAPPDATA%\hive-rust\identity.b64`
+/// 4. `hive-data\` next to the executable (portable install)
+/// 5. the system temp directory, as a last resort
+fn candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+
     if let Ok(explicit) = std::env::var("HIVE_IDENTITY") {
         if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
+            out.push(PathBuf::from(explicit));
         }
     }
 
-    let base = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|_| std::env::var("XDG_CONFIG_HOME").map(PathBuf::from))
-        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|_| std::env::temp_dir());
+    for var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(var) {
+            out.push(PathBuf::from(base).join("hive-rust").join("identity.b64"));
+        }
+    }
 
-    // `identity.b64` is the name the GUI has used all along; keeping it means an
-    // existing device keeps the uid other people have already seen.
-    base.join("hive-rust").join("identity.b64")
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("hive-data").join("identity.b64"));
+        }
+    }
+
+    out.push(std::env::temp_dir().join("hive-rust").join("identity.b64"));
+    out
+}
+
+/// Whether a directory can be created and written to.
+fn writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-probe");
+    let ok = std::fs::write(&probe, b"x").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+fn pick_path() -> PathBuf {
+    let list = candidates();
+
+    for candidate in &list {
+        if let Some(dir) = candidate.parent() {
+            if writable(dir) {
+                return candidate.clone();
+            }
+        }
+    }
+
+    // Nothing is writable: return the first candidate so the error names a real
+    // path instead of a made-up one.
+    list.into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("identity.b64"))
+}
+
+/// The identity file for this run.
+pub fn default_path() -> PathBuf {
+    CHOSEN.get_or_init(pick_path).clone()
 }
 
 /// Load the identity at `path`, creating and saving one if there is none.

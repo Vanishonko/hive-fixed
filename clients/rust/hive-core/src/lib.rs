@@ -24,6 +24,7 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod event;
+pub mod format;
 pub mod identity;
 pub mod identity_store;
 pub mod invite;

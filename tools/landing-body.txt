@@ -1,0 +1,270 @@
+    fn landing(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(self.palette.bg))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let width = ui.available_width();
+                        let content = width.min(900.0);
+
+                        ui.add_space((ui.available_height() * 0.08).clamp(20.0, 56.0));
+
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(((width - content) / 2.0).max(0.0));
+
+                            let brand_w = 290.0;
+                            let card_w = (content - brand_w - 32.0).clamp(320.0, 560.0);
+
+                            // ---- brand ----
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(brand_w, 440.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("Hive Lite")
+                                            .size(38.0)
+                                            .strong()
+                                            .color(self.palette.accent),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "encrypted chat, no server that can read it",
+                                        )
+                                        .color(self.palette.muted),
+                                    );
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Each server has a key that lives in its invite link. \
+                                             The backend stores opaque ids and ciphertext, \
+                                             nothing else.",
+                                        )
+                                        .small()
+                                        .color(self.palette.muted),
+                                    );
+                                    ui.add_space(26.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "device  {}",
+                                            short(&self.identity.uid(), 12)
+                                        ))
+                                        .small()
+                                        .monospace()
+                                        .color(self.palette.muted),
+                                    );
+                                },
+                            );
+
+                            ui.add_space(32.0);
+
+                            // ---- card ----
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(card_w, 440.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .fill(self.palette.bg2)
+                                        .stroke(egui::Stroke::new(1.0, self.palette.line))
+                                        .corner_radius(14)
+                                        .inner_margin(egui::Margin::same(24))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.set_min_height(380.0);
+
+                                            self.landing_tabs(ui);
+                                            ui.add_space(20.0);
+
+                                            match self.landing_tab {
+                                                LandingTab::SignIn => self.landing_sign_in(ui),
+                                                LandingTab::Create => self.landing_create(ui),
+                                                LandingTab::Server => self.landing_server(ui),
+                                            }
+                                        });
+                                },
+                            );
+                        });
+
+                        ui.add_space(18.0);
+
+                        if let Some(code) = self.recovery_code.clone() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(8.0);
+                                egui::Frame::NONE
+                                    .fill(self.palette.bg3)
+                                    .stroke(egui::Stroke::new(1.0, self.palette.accent))
+                                    .corner_radius(10)
+                                    .inner_margin(egui::Margin::same(16))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("write down your recovery code")
+                                                .small()
+                                                .color(self.palette.accent),
+                                        );
+                                        ui.label(RichText::new(&code).size(20.0).strong());
+                                        ui.label(
+                                            RichText::new(
+                                                "Shown once. It is the only way back in if the \
+                                                 password is lost.",
+                                            )
+                                            .small()
+                                            .color(self.palette.muted),
+                                        );
+                                    });
+                            });
+                        }
+
+                        if let Some(e) = self.error.clone() {
+                            ui.add_space(12.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(e).color(self.palette.danger));
+                            });
+                        }
+
+                        ui.add_space(28.0);
+                    });
+            });
+    }
+
+    fn landing_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let tabs = [
+                (LandingTab::SignIn, "Sign in"),
+                (LandingTab::Create, "Create account"),
+                (LandingTab::Server, "A server"),
+            ];
+
+            for (tab, label) in tabs {
+                let selected = self.landing_tab == tab;
+                let button = egui::Button::new(RichText::new(label).color(if selected {
+                    self.palette.on_accent
+                } else {
+                    self.palette.text
+                }))
+                .fill(if selected {
+                    self.palette.accent
+                } else {
+                    self.palette.bg3
+                })
+                .min_size(egui::vec2(0.0, 30.0));
+
+                if ui.add(button).clicked() {
+                    self.landing_tab = tab;
+                }
+            }
+        });
+    }
+
+    fn landing_sign_in(&mut self, ui: &mut egui::Ui) {
+        label_small(ui, &self.palette, "USERNAME");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_user)
+                .hint_text("your hive username")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(14.0);
+
+        label_small(ui, &self.palette, "PASSWORD");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_pass)
+                .password(true)
+                .hint_text("your password")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(20.0);
+
+        if primary(ui, &self.palette, "Sign in").clicked() {
+            self.sign_in();
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(
+                "Your identity and server list come from the account vault. The password never \
+                 leaves this process.",
+            )
+            .small()
+            .color(self.palette.muted),
+        );
+    }
+
+    fn landing_create(&mut self, ui: &mut egui::Ui) {
+        label_small(ui, &self.palette, "USERNAME");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_user)
+                .hint_text("pick a username")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(14.0);
+
+        label_small(ui, &self.palette, "PASSWORD");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_pass)
+                .password(true)
+                .hint_text("at least 8 characters")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(20.0);
+
+        if primary(ui, &self.palette, "Create account").clicked() {
+            self.sign_up();
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(
+                "The key is derived here (PBKDF2, 600k rounds) and wrapped twice: once for the \
+                 password, once for a recovery code you are shown once.",
+            )
+            .small()
+            .color(self.palette.muted),
+        );
+    }
+
+    fn landing_server(&mut self, ui: &mut egui::Ui) {
+        label_small(ui, &self.palette, "OPEN AN INVITE");
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 76.0).max(120.0);
+            ui.add_sized(
+                [width, 28.0],
+                egui::TextEdit::singleline(&mut self.join_input)
+                    .hint_text("#secret or a full invite link"),
+            );
+            if ui.button("Paste").clicked() {
+                if let Some(text) = paste_clipboard() {
+                    self.join_input = text.trim().to_string();
+                }
+            }
+        });
+        ui.add_space(10.0);
+        if primary(ui, &self.palette, "Open").clicked() {
+            self.open_link();
+        }
+
+        ui.add_space(22.0);
+        ui.separator();
+        ui.add_space(18.0);
+
+        label_small(ui, &self.palette, "OR CREATE A SERVER");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.create_name)
+                .hint_text("name it something")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(10.0);
+        if ui.button("Create").clicked() {
+            self.create_server();
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(
+                "A new server starts unprotected: the invite link is the key. Protect it later \
+                 to make kicks and bans real.",
+            )
+            .small()
+            .color(self.palette.muted),
+        );
+    }
+

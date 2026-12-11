@@ -30,7 +30,77 @@ use crate::{Error, Result};
 /// AAD for the identity blob.
 pub const IDENTITY_AAD: &str = "hive/identity/v1";
 
-/// Account-data keys are `^[a-z0-9_-]{1,40}$` on the server; refuse early so a
+/// AAD for the server-list blob.
+pub const SERVERS_AAD: &str = "hive/servers/v1";
+
+/// One server this account knows: its display name and the secret that opens it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServerEntry {
+    pub name: String,
+    pub secret: String,
+}
+
+/// Load the account's server list from the vault.
+///
+/// The reference client seals `{v:1, list:[{id, secret, name, at}], gone:{…}}`
+/// under `hive/servers/v1`. Signing in without this is why an account appeared to
+/// work but had nothing in it.
+pub async fn load_servers(
+    rest: &Rest,
+    token: &str,
+    vault_key: &[u8; 32],
+) -> Result<Option<Vec<ServerEntry>>> {
+    let Some(value) = get_data(rest, token, "servers").await? else {
+        return Ok(None);
+    };
+
+    let blob: SealedBlob = serde_json::from_value(value)
+        .map_err(|e| Error::Crypto(format!("server list blob is malformed: {e}")))?;
+
+    let value = account::unseal_blob(vault_key, SERVERS_AAD, &blob)?;
+    let list = value
+        .get("list")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for item in list {
+        // A server is usable only with both halves; skip damaged entries rather
+        // than failing the whole sign-in.
+        if let (Some(secret), Some(name)) = (
+            item.get("secret").and_then(Value::as_str),
+            item.get("name").and_then(Value::as_str),
+        ) {
+            if crate::crypto::unb64u(secret).map(|b| b.len() == 32).unwrap_or(false) {
+                out.push(ServerEntry {
+                    name: name.to_string(),
+                    secret: secret.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(Some(out))
+}
+
+/// Seal and upload a server list.
+pub async fn save_servers(
+    rest: &Rest,
+    token: &str,
+    vault_key: &[u8; 32],
+    servers: &[ServerEntry],
+) -> Result<()> {
+    let list: Vec<Value> = servers
+        .iter()
+        .map(|s| json!({ "name": s.name, "secret": s.secret }))
+        .collect();
+
+    let blob = account::seal_blob(vault_key, SERVERS_AAD, &json!({ "v": 1, "list": list }))?;
+    set_data(rest, token, "servers", &serde_json::to_value(&blob)?).await
+}
+
+/// Account data keys are `^[a-z0-9_-]{1,40}$` on the server; refuse early so a
 /// typo is an error here rather than a Postgres exception later.
 fn check_key(key: &str) -> Result<()> {
     let ok = !key.is_empty()
