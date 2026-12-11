@@ -1,0 +1,15 @@
+[package]
+name = "hive-gui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hive-gui"
+path = "src/main.rs"
+
+[dependencies]
+hive-core = { path = "../hive-core" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.38"
+tokio = { workspace = true }
+chrono = { workspace = true }

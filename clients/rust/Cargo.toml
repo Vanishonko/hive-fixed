@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["hive-core", "hive-cli"]
+members = ["hive-core", "hive-cli", "hive-gui"]
 
 [workspace.package]
 version = "0.1.0"
