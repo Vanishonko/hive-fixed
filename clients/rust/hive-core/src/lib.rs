@@ -25,6 +25,7 @@ pub mod keys;
 pub mod layer;
 pub mod model;
 pub mod rest;
+pub mod session;
 pub mod settings;
 
 pub use error::{Error, Result};

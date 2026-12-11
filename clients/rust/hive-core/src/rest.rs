@@ -1,5 +1,16 @@
 use crate::{config::SupabaseConfig, model::Row, Error, Result};
 
+/// What `hive_server_info` reports about a server id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerInfo {
+    /// True when the id is registered in `hive_servers`: writes must go through
+    /// `hive_post`, and the insert policy refuses direct rows.
+    pub registered: bool,
+    /// The key version the database currently accepts.
+    pub epoch: u32,
+    pub deleted: bool,
+}
+
 /// PostgREST access to the one table that matters.
 ///
 /// PostgREST takes filters as query parameters, so `room=eq.<hash>` is a URL,
@@ -168,6 +179,84 @@ impl Rest {
         }
 
         serde_json::from_str(&body).map_err(Error::from)
+    }
+
+    /// Is this a protected server, and at which key version?
+    ///
+    /// `hive_server_info` is callable by anyone: the id is public (it is in every
+    /// row), and knowing whether the server is protected is what tells a client
+    /// whether a plain insert will work or `hive_post` with a write token is needed.
+    pub async fn server_info(&self, pid: &str) -> Result<ServerInfo> {
+        let value = self
+            .rpc("hive_server_info", &serde_json::json!({ "p_server": pid }))
+            .await?;
+
+        Ok(ServerInfo {
+            registered: value
+                .get("registered")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            epoch: value
+                .get("epoch")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32,
+            deleted: value
+                .get("deleted")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    /// Append a row to a protected server through the write gate.
+    ///
+    /// Direct inserts are refused for registered servers by the insert policy, so
+    /// this is the only way in. The token is the epoch's write token; a stale one
+    /// comes back as an error naming the problem, which the caller resolves by
+    /// reloading the settings log and retrying.
+    pub async fn post_protected(
+        &self,
+        pid: &str,
+        room: &str,
+        iv: &str,
+        ct: &str,
+        token: &str,
+    ) -> Result<Row> {
+        let value = self
+            .rpc(
+                "hive_post",
+                &serde_json::json!({
+                    "p_server": pid,
+                    "p_room": room,
+                    "p_iv": iv,
+                    "p_ct": ct,
+                    "p_token": token,
+                }),
+            )
+            .await?;
+
+        let id = value
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| Error::Backend {
+                status: 200,
+                body: "hive_post returned no row id".into(),
+            })?;
+
+        let created_at = value
+            .get("created_at")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .unwrap_or_else(chrono::Utc::now);
+
+        Ok(Row {
+            id,
+            server: pid.to_string(),
+            room: room.to_string(),
+            iv: iv.to_string(),
+            ct: ct.to_string(),
+            created_at,
+        })
     }
 
     /// Append one sealed row and return what the database stored.

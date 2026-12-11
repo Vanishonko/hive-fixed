@@ -29,6 +29,7 @@ pub const TS_SKEW_MS: i64 = 10 * 60 * 1000;
 pub const CT_MAX: usize = 12_000;
 
 /// A signed event and the sealed envelope that carries it.
+#[derive(Debug, Clone)]
 pub struct SealedEvent {
     pub event: Value,
     pub iv: String,
@@ -64,6 +65,33 @@ pub fn new_event(
     server: &ServerSecret,
     identity: &Identity,
     room: &str,
+    obj: Map<String, Value>,
+    ts_ms: i64,
+    allow_zip: bool,
+) -> Result<SealedEvent> {
+    new_event_at(
+        server.id(),
+        &server.keys.key,
+        0,
+        identity,
+        room,
+        obj,
+        ts_ms,
+        allow_zip,
+    )
+}
+
+/// Sign and seal an event with a specific key and epoch.
+///
+/// On a protected server, rows are sealed with the current epoch key and their `iv`
+/// carries an `e<n>:` prefix so a reader knows which key to use before it tries
+/// (upstream `sealRow`, app.js:3956). Epoch 0 has no prefix.
+pub fn new_event_at(
+    server_id: &str,
+    key: &[u8; crate::crypto::KEY_LEN],
+    epoch: u32,
+    identity: &Identity,
+    room: &str,
     mut obj: Map<String, Value>,
     ts_ms: i64,
     allow_zip: bool,
@@ -75,24 +103,28 @@ pub fn new_event(
     obj.insert("pk".into(), json!(identity.public_b64()));
 
     let unsigned = Value::Object(obj.clone());
-    let sig = identity.sign(signing_payload(&unsigned, server.id(), room).as_bytes());
+    let sig = identity.sign(signing_payload(&unsigned, server_id, room).as_bytes());
 
     obj.insert("sig".into(), json!(sig));
     let event = Value::Object(obj);
 
-    seal_event(server, room, &event, allow_zip)
+    let mut sealed = seal_event(key, room, &event, allow_zip)?;
+    if epoch > 0 {
+        sealed.iv = format!("e{epoch}:{}", sealed.iv);
+    }
+    Ok(sealed)
 }
 
 /// Seal an already-signed event, compressing only when it would not fit.
 fn seal_event(
-    server: &ServerSecret,
+    key: &[u8; crate::crypto::KEY_LEN],
     room: &str,
     event: &Value,
     allow_zip: bool,
 ) -> Result<SealedEvent> {
     let body = serde_json::to_vec(event)?;
 
-    let plain = seal(&server.keys.key, room, &body, false)?;
+    let plain = seal(key, room, &body, false)?;
     if plain.ct.len() <= CT_MAX || !allow_zip {
         if plain.ct.len() > CT_MAX {
             return Err(Error::Crypto(format!(
@@ -109,7 +141,7 @@ fn seal_event(
         });
     }
 
-    let zipped = seal(&server.keys.key, room, &body, true)?;
+    let zipped = seal(key, room, &body, true)?;
     if zipped.ct.len() > CT_MAX {
         return Err(Error::Crypto(format!(
             "event is {} characters sealed, over the {} limit even compressed",

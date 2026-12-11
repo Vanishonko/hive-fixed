@@ -1,0 +1,283 @@
+//! A server as this client holds it: secret, key ring, and how to read or post.
+//!
+//! This is the layer the UI and CLI talk to, so neither has to know whether a
+//! server is protected. The difference is entirely here:
+//!
+//! | | unprotected (legacy) | protected |
+//! |---|---|---|
+//! | read | server key from the secret | epoch key from the key ring |
+//! | write | direct insert | `hive_post` with the epoch's write token |
+//! | iv | plain base64 | `e<n>:` prefix once rotated |
+
+use serde_json::Value;
+
+use crate::crypto::ServerSecret;
+use crate::event::{new_event_at, SealedEvent};
+use crate::identity::Identity;
+use crate::keys::KeyRing;
+use crate::layer::{self, Layer};
+use crate::model::Row;
+use crate::rest::{Rest, ServerInfo};
+use crate::{Error, Result};
+
+/// Everything needed to read from and post to one server.
+pub struct ServerState {
+    pub secret: ServerSecret,
+    pub ring: KeyRing,
+    pub info: ServerInfo,
+}
+
+impl ServerState {
+    /// Load the settings log and ask the database what kind of server this is.
+    ///
+    /// Both halves matter: the log gives the keys this device can unwrap, and
+    /// `hive_server_info` gives the epoch the database will actually accept. A
+    /// device can hold keys the database has moved past, and vice versa.
+    pub async fn load(rest: &Rest, secret: ServerSecret, identity: &Identity) -> Result<Self> {
+        let meta = rest.oldest(secret.meta_room(), 500).await?;
+        let ring = KeyRing::from_meta(&secret, identity, &meta)?;
+        let info = rest.server_info(&secret.keys.pid).await?;
+
+        Ok(Self { secret, ring, info })
+    }
+
+    /// The key version rows are sealed with right now.
+    pub fn epoch(&self) -> u32 {
+        if self.info.registered {
+            self.info.epoch
+        } else {
+            0
+        }
+    }
+
+    pub fn is_protected(&self) -> bool {
+        self.info.registered
+    }
+
+    /// True when this device holds the key the database currently wants.
+    ///
+    /// False is the "kicked, or not let in yet" state: rows above the key this
+    /// device has cannot be read, and posting is refused.
+    pub fn unlocked(&self) -> bool {
+        !self.info.registered || self.ring.has(self.info.epoch)
+    }
+
+    /// The epoch key rows are sealed with, if this device has it.
+    pub fn key(&self) -> Option<&[u8; 32]> {
+        self.ring.key(self.epoch())
+    }
+
+    /// Decrypt one row, choosing the key by the `iv` layer.
+    pub fn open(&self, room: &str, row: &Row) -> Result<Value> {
+        match layer::parse(&row.iv) {
+            Layer::Plaintext => serde_json::from_str(&row.ct)
+                .map_err(|e| Error::Crypto(format!("plaintext row is not JSON: {e}"))),
+
+            Layer::Epoch { epoch, iv } => {
+                let key = self.ring.key(epoch).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "this row was sealed with server key version {epoch}, which this device \
+                         does not have. It was removed from the server, or never let in after a \
+                         rotation."
+                    ))
+                })?;
+                let bytes = crate::crypto::unseal(key, room, &iv, &row.ct)?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::Crypto(format!("row payload is not JSON: {e}")))
+            }
+
+            Layer::KeyExchange { .. } => Err(Error::Unsupported(
+                "this is a key event, not a message".into(),
+            )),
+
+            Layer::Channel { version, .. } => Err(Error::Unsupported(format!(
+                "this row belongs to a private channel (key version {version}), which this \
+                 client cannot open yet"
+            ))),
+        }
+    }
+
+    /// Sign and seal a message to send into `room`.
+    pub fn seal_message(
+        &self,
+        identity: &Identity,
+        room: &str,
+        text: &str,
+        ts_ms: i64,
+    ) -> Result<SealedEvent> {
+        let epoch = self.epoch();
+
+        let key = self.ring.key(epoch).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "this device does not have server key version {epoch}, so it cannot post. \
+                 Someone in the server has to let it in again."
+            ))
+        })?;
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("k".into(), serde_json::json!("msg"));
+        obj.insert("t".into(), serde_json::json!(text));
+
+        new_event_at(
+            self.secret.id(),
+            key,
+            epoch,
+            identity,
+            room,
+            obj,
+            ts_ms,
+            true,
+        )
+    }
+
+    /// Append a sealed row: direct insert when unprotected, `hive_post` when not.
+    pub async fn post(&self, rest: &Rest, room: &str, sealed: &SealedEvent) -> Result<Row> {
+        if !self.info.registered {
+            return rest
+                .insert(self.secret.id(), room, &sealed.iv, &sealed.ct)
+                .await;
+        }
+
+        let token = self.ring.write_token(self.info.epoch)?;
+        rest.post_protected(
+            &self.secret.keys.pid,
+            room,
+            &sealed.iv,
+            &sealed.ct,
+            &token,
+        )
+        .await
+    }
+
+    /// Whether the settings log's own rows can be read with this device's keys.
+    ///
+    /// Used to distinguish "empty server" from "I cannot see this server".
+    pub fn can_read_settings(&self) -> bool {
+        self.unlocked()
+    }
+}
+
+/// A server id that is used in the database: `pid` once registered, `id` before.
+///
+/// Kept as a helper because mixing the two up produces rows nobody can find.
+pub fn db_server_id(secret: &ServerSecret, registered: bool) -> &str {
+    if registered {
+        &secret.keys.pid
+    } else {
+        &secret.keys.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::seal;
+
+    fn state(registered: bool, epoch: u32, keys: &[u32]) -> ServerState {
+        let secret = ServerSecret::from_slice(&[31u8; 32]).unwrap();
+        let mut ring = KeyRing {
+            epochs: std::collections::BTreeMap::from([(0u32, secret.keys.key)]),
+            wt0: secret.keys.wt0.clone(),
+            ..Default::default()
+        };
+        for e in keys {
+            ring.epochs.insert(*e, [(*e as u8) + 1; 32]);
+        }
+        ring.current = *ring.epochs.keys().next_back().unwrap();
+
+        ServerState {
+            secret,
+            ring,
+            info: ServerInfo {
+                registered,
+                epoch,
+                deleted: false,
+            },
+        }
+    }
+
+    #[test]
+    fn unprotected_servers_use_epoch_zero() {
+        let s = state(false, 0, &[]);
+        assert_eq!(s.epoch(), 0);
+        assert!(s.unlocked());
+        assert_eq!(db_server_id(&s.secret, false), s.secret.id());
+    }
+
+    #[test]
+    fn registered_servers_use_the_database_epoch() {
+        let s = state(true, 3, &[1, 2, 3]);
+        assert_eq!(s.epoch(), 3);
+        assert!(s.unlocked());
+        assert_eq!(db_server_id(&s.secret, true), s.secret.keys.pid);
+    }
+
+    #[test]
+    fn a_missing_epoch_key_reads_as_locked() {
+        let s = state(true, 4, &[1, 2, 3]);
+        assert!(!s.unlocked(), "epoch 4 key is missing");
+        assert!(s.key().is_none());
+    }
+
+    #[test]
+    fn opening_a_row_picks_the_key_from_the_iv_prefix() {
+        let s = state(true, 2, &[1, 2]);
+        let room = "room";
+        let key = *s.ring.key(2).unwrap();
+
+        let sealed = seal(&key, room, br#"{"k":"msg","t":"hi"}"#, false).unwrap();
+        let row = Row {
+            id: 1,
+            server: s.secret.id().to_string(),
+            room: room.to_string(),
+            iv: format!("e2:{}", sealed.iv),
+            ct: sealed.ct,
+            created_at: chrono::Utc::now(),
+        };
+
+        let event = s.open(room, &row).unwrap();
+        assert_eq!(event["t"], "hi");
+    }
+
+    #[test]
+    fn opening_a_row_for_a_missing_epoch_says_so() {
+        let s = state(true, 2, &[1]);
+        let room = "room";
+        let sealed = seal(&[9u8; 32], room, br#"{"k":"msg"}"#, false).unwrap();
+        let row = Row {
+            id: 1,
+            server: s.secret.id().to_string(),
+            room: room.to_string(),
+            iv: format!("e9:{}", sealed.iv),
+            ct: sealed.ct,
+            created_at: chrono::Utc::now(),
+        };
+
+        let err = s.open(room, &row).unwrap_err().to_string();
+        assert!(err.contains("version 9"), "message was: {err}");
+    }
+
+    #[test]
+    fn sealed_messages_carry_the_epoch_prefix() {
+        let s = state(true, 2, &[1, 2]);
+        let me = Identity::generate();
+        let sealed = s.seal_message(&me, "room", "hello", 1).unwrap();
+        assert!(sealed.iv.starts_with("e2:"), "iv was {}", sealed.iv);
+    }
+
+    #[test]
+    fn unprotected_messages_have_no_prefix() {
+        let s = state(false, 0, &[]);
+        let me = Identity::generate();
+        let sealed = s.seal_message(&me, "room", "hello", 1).unwrap();
+        assert!(!sealed.iv.contains(':'), "iv was {}", sealed.iv);
+    }
+
+    #[test]
+    fn a_locked_device_cannot_seal() {
+        let s = state(true, 5, &[1, 2]);
+        let me = Identity::generate();
+        let err = s.seal_message(&me, "room", "hello", 1).unwrap_err().to_string();
+        assert!(err.contains("version 5"), "message was: {err}");
+    }
+}
