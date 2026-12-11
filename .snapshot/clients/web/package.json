@@ -1,9 +1,0 @@
-{
-  "name": "hive-web",
-  "private": true,
-  "type": "module",
-  "description": "Node needs this to treat src/*.js as ES modules when the test scripts import them. The browser ignores it: the app is served as plain static files with no build step.",
-  "scripts": {
-    "check": "node ../../tools/check-crypto.mjs"
-  }
-}
