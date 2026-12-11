@@ -369,7 +369,36 @@ pub async fn rotate(
     Ok(e)
 }
 
-/// Finish a rotation this device started but did not confirm.
+/// Is this server stuck on a key change that never finished?
+///
+/// The database's counter can be ahead of the newest key event when a rotation's
+/// author closed between the two writes. Nobody has that key, so every post is
+/// refused, and the fix is a rotation that goes past the counter (our rotate() does
+/// that automatically). Returning the explanation here is what lets the client say so
+/// instead of showing a bare "post failed".
+pub async fn stuck_key_hint(
+    rest: &Rest,
+    state: &crate::session::ServerState,
+) -> Result<Option<String>> {
+    if !state.is_protected() {
+        return Ok(None);
+    }
+
+    let info = rest.server_info(&state.secret.keys.pid).await?;
+    let known = state.ring.db_epoch.max(state.ring.current);
+
+    if info.epoch > known {
+        return Ok(Some(
+            "A server key change didn't finish, so nobody can post here right now. \
+             Open Settings → Server key → Rotate key to repair it."
+                .into(),
+        ));
+    }
+
+    Ok(None)
+}
+
+
 ///
 /// Called after a server loads. Returns the key version that was delivered, if any.
 pub async fn resume_pending(

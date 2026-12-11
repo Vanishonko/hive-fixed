@@ -994,6 +994,28 @@ impl HiveApp {
                     None => (Vec::new(), hive_core::actions::ChannelLog::new()),
                 };
 
+                // Hand channel keys to members who may lack them. This is the grant
+                // the reference app performs on a visibility change; without it a
+                // member who joined later has no way to ever receive the key.
+                if state.is_protected() {
+                    let members = hive_core::chankeys::roster(&meta, &state);
+
+                    for channel in &channels {
+                        if state.ring.channel_current(&channel.id).is_some()
+                            && !hive_core::chankeys::is_restricted(&meta, &state, &channel.id)
+                        {
+                            let _ = hive_core::chankeys::auto_grant(
+                                &rest,
+                                &state,
+                                &identity,
+                                &channel.id,
+                                &members,
+                            )
+                            .await;
+                        }
+                    }
+                }
+
                 Ok::<_, hive_core::Error>((state, name, channels, messages, log, keyed))
             }
             .await;
@@ -1086,8 +1108,18 @@ impl HiveApp {
                     obj,
                     chrono::Utc::now().timestamp_millis(),
                 )?;
-                state.post(&rest, &channel.room, &sealed).await?;
-                Ok::<_, hive_core::Error>(())
+
+                match state.post(&rest, &channel.room, &sealed).await {
+                    Ok(_) => Ok::<_, hive_core::Error>(()),
+                    Err(err) => {
+                        // A refused post may mean the database moved to a key nobody
+                        // received. Say that instead of leaving the bare error.
+                        match hive_core::protect::stuck_key_hint(&rest, &state).await {
+                            Ok(Some(hint)) => Err(hive_core::Error::Unsupported(hint)),
+                            _ => Err(err),
+                        }
+                    }
+                }
             }
             .await;
 
@@ -1829,6 +1861,7 @@ impl eframe::App for HiveApp {
             // Collect first: applying a row needs `&mut self`, which the borrow of
             // the subscription would otherwise forbid.
             let mut incoming: Vec<Row> = Vec::new();
+            let mut meta_changed = false;
 
             while let Ok(event) = subscription.events.try_recv() {
                 match event {
@@ -1843,7 +1876,22 @@ impl eframe::App for HiveApp {
             }
 
             for row in incoming {
+                // A key event in the settings room changes what this device can read:
+                // reload the server so the ring absorbs it (and so a channel that was
+                // waiting for its key opens on its own).
+                if self
+                    .server
+                    .as_ref()
+                    .is_some_and(|state| row.room == state.secret.meta_room())
+                {
+                    meta_changed = true;
+                }
+
                 self.apply_live_row(row);
+            }
+
+            if meta_changed && !self.busy {
+                self.load_server();
             }
         }
 
@@ -2663,7 +2711,44 @@ impl HiveApp {
                 );
                 ui.add_space(4.0);
 
+                // A keyed channel this device has no key for: say so plainly, because
+                // "cannot read" rows look like corruption rather than a delivery wait.
+                let waiting_for_key = self.current.as_ref().is_some_and(|channel| {
+                    self.current_keyed
+                        && self
+                            .server
+                            .as_ref()
+                            .is_some_and(|state| state.ring.channel_current(&channel.id).is_none())
+                });
+
                 let mut actions: Vec<UiAction> = Vec::new();
+
+                if waiting_for_key {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        egui::Frame::NONE
+                            .fill(self.palette.bg3)
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("waiting for this channel's key")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(self.palette.accent),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "It arrives on its own from a member whose device is \
+                                         open, and this channel unlocks when it does.",
+                                    )
+                                    .size(11.5)
+                                    .color(self.palette.muted),
+                                );
+                            });
+                    });
+                    ui.add_space(6.0);
+                }
 
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)

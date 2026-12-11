@@ -311,6 +311,75 @@ fn wrap_for(
     Ok((epk, wraps))
 }
 
+/// Channel ids whose key this device has already handed out this run.
+///
+/// Granting is idempotent for the recipient (same key, absorbed twice is harmless),
+/// but re-posting on every reload would be noise in the settings log, so it happens
+/// once per channel per run.
+fn granted_this_run() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static GRANTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    GRANTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Hand the channel's current key to members who may not have it yet.
+///
+/// This is the reference app's `ckGrant`: any member holding the key can pass it on.
+/// It is what makes a "user only" channel readable for someone who joined after the
+/// key was created — without it the key exists but nobody ever receives it.
+///
+/// Returns how many members were addressed. Refuses (returns 0) when this device has
+/// no key for the channel, when the channel is restricted in ways this client cannot
+/// evaluate, or when it has already granted this channel during this run.
+pub async fn auto_grant(
+    rest: &crate::rest::Rest,
+    state: &ServerState,
+    identity: &Identity,
+    channel_id: &str,
+    members: &[Member],
+) -> Result<usize> {
+    let Some((version, key)) = state.ring.channel_current(channel_id) else {
+        return Ok(0);
+    };
+
+    let grant_key = format!("{channel_id}@{version}");
+    {
+        let mut granted = granted_this_run()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !granted.insert(grant_key) {
+            return Ok(0);
+        }
+    }
+
+    let recipients: Vec<(String, Vec<u8>)> = members
+        .iter()
+        .filter(|m| m.addressable() && m.uid != identity.uid())
+        .filter_map(|m| m.ek.clone().map(|ek| (m.uid.clone(), ek)))
+        .collect();
+
+    if recipients.is_empty() {
+        return Ok(0);
+    }
+
+    let key = *key;
+    let events = issue_grant(
+        state,
+        identity,
+        channel_id,
+        version,
+        &key,
+        &recipients,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+
+    for event in &events {
+        state.post(rest, &state.secret.meta_room(), event).await?;
+    }
+
+    Ok(recipients.len())
+}
+
 /// The raw bytes of a channel key, if this device holds that version.
 pub fn local_key(state: &ServerState, channel_id: &str, version: u32) -> Option<[u8; 32]> {
     state.ring.channel_key(channel_id, version).copied()
