@@ -18,6 +18,7 @@ base64 = { workspace = true }
 hex = { workspace = true }
 p256 = { workspace = true }
 pbkdf2 = { workspace = true }
+unicode-normalization = { workspace = true }
 flate2 = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }

@@ -459,7 +459,7 @@ impl HiveApp {
 
                 let session = account::login(&rest, &creds)
                     .await
-                    .map_err(|e| step("signing in", e))?;
+                    .map_err(|e| step("signing in (username must exist; 3-24 chars, a-z 0-9 . _ -)", e))?;
 
                 let record_value = account_store::get_data(&rest, &session.token, "vault")
                     .await
@@ -1632,6 +1632,12 @@ impl HiveApp {
             )
             .small()
             .color(self.palette.muted),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Username: 3-24 characters, a-z 0-9 . _ -")
+                .small()
+                .color(self.palette.muted),
         );
     }
 

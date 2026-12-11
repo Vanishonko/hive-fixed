@@ -49,21 +49,14 @@
 //! not put `#[derive(Debug)]` on them. Nothing in this module logs, and no error
 //! built here embeds a password, an `auth`, or a key.
 //!
-//! # Known gap: NFC normalisation of the password
+//! # Password normalisation
 //!
-//! The browser derives over `String(password).normalize("NFC")` (spec §1.1).
-//! Full NFC needs the Unicode composition tables, which live in the
-//! `unicode-normalization` crate; that is a dependency this client has
-//! deliberately not taken, so [`normalize_password`] cannot run the real
-//! algorithm. It passes ASCII through unchanged (NFC is the identity on ASCII)
-//! and accepts non-ASCII text that contains no combining mark from the common
-//! accent blocks — which is what normal keyboard and IME input produces, and
-//! which is already NFC in practice. A *decomposed* accented password (base
-//! letter plus a combining mark) would derive a different key in the browser, so
-//! it is refused loudly rather than hashed wrong. Non-NFC input that carries no
-//! detectable mark (decomposed Hangul jamo, singleton decompositions such as
-//! U+212B ANGSTROM SIGN) remains a residual gap, stated here rather than
-//! silently approximated. See `docs/map/accounts.md` §7.2, item 3.
+//! The browser derives over `String(password).normalize("NFC")` (spec §1.1), so this
+//! client does the same using the real Unicode tables (`unicode-normalization`).
+//! That matters in practice: macOS and several IMEs produce decomposed accents
+//! (base letter plus combining mark), and hashing those bytes directly would reject
+//! the correct password. An earlier build passed only already-composed text through
+//! and refused the rest; see `docs/map/accounts.md` §7.2, item 3.
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -289,8 +282,8 @@ pub fn validate_username(raw: &str) -> Result<String> {
 ///
 /// `username` is canonicalised here, so `derive(" Alice ", pw)` and
 /// `derive("alice", pw)` are the same derivation. The password is
-/// NFC-normalised first — see the module docs for the one edge case this build
-/// cannot handle.
+/// NFC-normalised first, so a decomposed accent and its composed form derive the
+/// same account — see the module docs.
 ///
 /// This is deliberately synchronous and expensive (600,000 PBKDF2 rounds, on the
 /// order of a second on a normal machine): callers must run it on a blocking
@@ -335,49 +328,15 @@ fn credentials_from_master(username: String, master: &[u8; KEY_LEN]) -> Credenti
 
 /// NFC-normalise a password the way `String.prototype.normalize("NFC")` does.
 ///
-/// See the module docs: this build has no Unicode composition tables, so it can
-/// only pass through text where NFC is known to be a no-op. Decomposed input is
-/// refused rather than hashed under bytes the browser would never derive.
+/// This has to be the real algorithm, not an approximation: the browser derives the
+/// key from the composed form, so a password typed with a decomposed accent (base
+/// letter + combining mark, which macOS and many IMEs produce) would hash to
+/// different bytes and the correct password would be rejected. `unicode-normalization`
+/// implements the Unicode tables, so this now matches the browser exactly.
 fn normalize_password(password: &str) -> Result<String> {
-    if password.is_ascii() {
-        // NFC is the identity on ASCII.
-        return Ok(password.to_string());
-    }
+    use unicode_normalization::UnicodeNormalization;
 
-    if password.chars().any(is_combining_mark) {
-        return Err(Error::Unsupported(
-            "this password contains combining accent marks (accents typed as separate \
-             characters). Hive normalises passwords to NFC before deriving the key, and this \
-             build has no Unicode normalisation tables, so it would derive a different key \
-             than Hive on the web. Type the accented letters directly, or use an ASCII \
-             password.".into(),
-        ));
-    }
-
-    // Non-ASCII text without combining marks is what keyboards and IMEs produce
-    // and is already NFC in practice. It is passed through unchanged; input that
-    // is non-NFC but carries no mark from the blocks below (e.g. decomposed
-    // Hangul jamo, or a singleton like U+212B ANGSTROM SIGN) cannot be detected
-    // without the same tables and is a documented residual gap here rather than
-    // something this function pretends to solve.
-    Ok(password.to_string())
-}
-
-/// Combining marks that a browser would compose with a preceding base letter.
-///
-/// These are the blocks a person actually types/pastes as decomposed accents;
-/// their presence tells us we would need the real normaliser.
-fn is_combining_mark(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x0300..=0x036F   // Combining Diacritical Marks (Latin/Greek/Cyrillic)
-        | 0x0483..=0x0489 // Cyrillic combining titlo/pokrytie
-        | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
-        | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
-        | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
-        | 0x3099..=0x309A // Combining kana voiced sound marks
-        | 0xFE20..=0xFE2F // Combining Half Marks
-    )
+    Ok(password.nfc().collect())
 }
 
 /// A fresh 32-byte vault key VK (§1.3).
@@ -1220,24 +1179,28 @@ mod tests {
     }
 
     #[test]
-    fn nfc_limitation_is_reported_not_guessed() {
-        // ASCII and precomposed (already-NFC) text pass through unchanged.
+    fn passwords_are_composed_to_nfc_like_the_browser() {
+        // Already-NFC text is unchanged.
         assert_eq!(
             normalize_password("Plain-ASCII-1").unwrap(),
             "Plain-ASCII-1"
         );
         assert_eq!(normalize_password("café").unwrap(), "café");
 
-        // Decomposed input is the case this build cannot reproduce; it must fail
-        // loudly, before PBKDF2, instead of deriving a different account.
+        // A decomposed accent (base letter + U+0301) must compose, or the correct
+        // password derives a different key than the browser's.
         let decomposed = "cafe\u{0301}";
-        match normalize_password(decomposed) {
-            Err(Error::Unsupported(message)) => {
-                assert!(message.contains("NFC"), "message was: {message}");
-            }
-            other => panic!("decomposed input must be refused, got {other:?}"),
-        }
-        assert!(derive("alice", decomposed).is_err());
+        assert_eq!(normalize_password(decomposed).unwrap(), "café");
+
+        // Both spellings must therefore produce the same account keys.
+        let composed = derive("alice", "café").unwrap();
+        let decomposed = derive("alice", "cafe\u{0301}").unwrap();
+        assert_eq!(composed.auth_hex, decomposed.auth_hex);
+        assert_eq!(composed.vault_key, decomposed.vault_key);
+
+        // Cyrillic and emoji are untouched but still accepted.
+        assert_eq!(normalize_password("парола").unwrap(), "парола");
+        assert_eq!(normalize_password("pw-🔐-1").unwrap(), "pw-🔐-1");
     }
 
     #[test]

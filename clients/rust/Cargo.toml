@@ -30,6 +30,10 @@ p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "arithmetic"] }
 # Accounts: PBKDF2-HMAC-SHA256, 600k rounds (see docs/map/accounts.md). bcrypt is
 # the server's job, never the client's.
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+# Real NFC for passwords. The browser derives over String(password).normalize("NFC");
+# without these tables a decomposed accent hashes to a different key and the account
+# simply refuses the correct password.
+unicode-normalization = "0.1"
 # deflate-raw for long rows: same format as the browser's CompressionStream.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Realtime. native-tls again, for the same reason as reqwest: no C toolchain here.
