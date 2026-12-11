@@ -146,6 +146,8 @@ enum Msg {
     },
     /// A realtime subscription is live.
     Live(hive_core::realtime::Realtime),
+    /// A saved session was still valid: this account is signed in.
+    Resumed(String),
     /// A settings write landed; reload from the log.
     Wrote,
     Failed(String),
@@ -200,10 +202,14 @@ struct HiveApp {
     live_dirty: bool,
     /// On a narrow window the channel list collapses behind this.
     side_open: bool,
+    /// The server switcher window.
+    servers_open: bool,
 
     /// The colours currently in use, and the name to persist.
     palette: Palette,
     theme_name: String,
+    /// Whether we have tried to resume a saved session this run.
+    resume_attempted: bool,
 
     // server settings
     settings_open: bool,
@@ -259,8 +265,10 @@ impl HiveApp {
             realtime: None,
             live_dirty: false,
             side_open: true,
+            servers_open: false,
             palette,
             theme_name,
+            resume_attempted: false,
             settings_open: false,
             rename_input: String::new(),
             new_channel_input: String::new(),
@@ -679,6 +687,38 @@ impl HiveApp {
             });
             ctx.request_repaint();
         });
+    }
+
+    /// Leave the open server and go back to the first screen.
+    fn go_landing(&mut self) {
+        self.screen = Screen::Land;
+        self.server = None;
+        self.secret = None;
+        self.channels.clear();
+        self.current = None;
+        self.messages.clear();
+        self.realtime = None;
+        self.servers_open = false;
+        self.reply_to = None;
+        self.editing = None;
+        self.error = None;
+        self.status = None;
+        self.landing_tab = LandingTab::Server;
+    }
+
+    /// Open a known server by its secret.
+    fn open_known(&mut self, secret: String) {
+        self.join_input = secret;
+        self.servers_open = false;
+        self.open_link();
+    }
+
+    /// Forget the account session. The device identity stays, so servers keep working.
+    fn sign_out(&mut self) {
+        identity_store::clear_session();
+        self.account_name = None;
+        self.recovery_code = None;
+        self.status = Some("signed out".into());
     }
 
     /// Replay the settings log and read the first channel.
@@ -1315,10 +1355,40 @@ impl eframe::App for HiveApp {
                 }
                 Msg::Posted => self.reload_current(),
                 Msg::Wrote => self.load_server(),
+                Msg::Resumed(username) => {
+                    self.account_name = Some(username.clone());
+                    self.status = Some(format!("signed in as {username}"));
+                }
                 Msg::Failed(e) => {
                     self.error = Some(e);
                     self.status = Some("error".into());
                 }
+            }
+        }
+
+        // Resume a saved account session once per run. The vault needs the password,
+        // but the session token is enough to know who is signed in — and the identity
+        // was saved to disk at sign-in, so nothing has to be unlocked again.
+        if !self.resume_attempted {
+            self.resume_attempted = true;
+
+            if let Some(token) = identity_store::load_session() {
+                let config = self.config.clone();
+                let tx = self.tx.clone();
+                let ctx = self.egui_ctx.clone();
+
+                self.runtime.spawn(async move {
+                    if let Ok(rest) = Rest::new(config) {
+                        match hive_core::account::whoami(&rest, &token).await {
+                            Ok(Some(username)) => {
+                                let _ = tx.send(Msg::Resumed(username));
+                            }
+                            Ok(None) => identity_store::clear_session(),
+                            Err(_) => {}
+                        }
+                    }
+                    ctx.request_repaint();
+                });
             }
         }
 
@@ -1359,6 +1429,10 @@ impl eframe::App for HiveApp {
 
         if self.settings_open {
             self.settings_window(ui);
+        }
+
+        if self.servers_open {
+            self.servers_window(ui);
         }
     }
 }
@@ -1685,6 +1759,9 @@ impl HiveApp {
                     }
                     if ui.button("⚙ Settings").clicked() {
                         self.settings_open = true;
+                    }
+                    if ui.button("⌂ Servers").clicked() {
+                        self.servers_open = true;
                     }
                     if self.busy {
                         ui.spinner();
@@ -2053,6 +2130,83 @@ impl HiveApp {
                     }
                 }
             });
+    }
+
+    fn servers_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut open = self.servers_open;
+
+        // Cloned so the closure does not borrow `self` while the results are applied.
+        let known = self.known.clone();
+        let account = self.account_name.clone();
+        let palette = self.palette;
+
+        let mut pick: Option<String> = None;
+        let mut go_landing = false;
+        let mut sign_out = false;
+
+        egui::Window::new("Servers")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(&ctx, |ui| {
+                if known.is_empty() {
+                    ui.label(
+                        RichText::new("Nothing here yet. Join an invite or create a server.")
+                            .small()
+                            .color(palette.muted),
+                    );
+                }
+
+                for server in &known {
+                    let button = egui::Button::new(format!("# {}", server.name))
+                        .fill(palette.bg3)
+                        .min_size(egui::vec2(ui.available_width(), 28.0));
+
+                    if ui.add(button).clicked() {
+                        pick = Some(server.secret.clone());
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if ui.button("+ Add or join a server…").clicked() {
+                    go_landing = true;
+                }
+
+                ui.add_space(10.0);
+
+                match &account {
+                    Some(name) => {
+                        ui.label(
+                            RichText::new(format!("signed in as {name}"))
+                                .small()
+                                .color(palette.good),
+                        );
+                        if ui.button("Sign out").clicked() {
+                            sign_out = true;
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("not signed in").small().color(palette.muted));
+                    }
+                }
+            });
+
+        self.servers_open = open;
+
+        if let Some(secret) = pick {
+            self.open_known(secret);
+        }
+        if go_landing {
+            self.go_landing();
+        }
+        if sign_out {
+            self.sign_out();
+        }
     }
 
     fn settings_window(&mut self, ui: &mut egui::Ui) {
