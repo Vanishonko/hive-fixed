@@ -2,7 +2,7 @@
 
 > **Status:** working map, 2026-12-11 · **Target:** the Hive chat app in the read-only reference clone
 > `upstream-hive/` (`upstream-hive/app.js`, `upstream-hive/style.css`, `upstream-hive/theme.js`, `upstream-hive/mcp/`,
-> `upstream-hive/tools/`, 16 `setup-*.sql` files, 73 dated reports in `upstream-hive/docs/reports/`).
+> `upstream-hive/tools/`, 15 setup SQL files (plus `reset-everything.sql`), 73 dated reports in `upstream-hive/docs/reports/`).
 > **Nothing under `upstream-hive/` was modified.** All observations come from read/grep only.
 > **Purpose:** decide what a v1 keeps, what waits for v2, what gets cut, and what is good enough to extract and sell.
 > File was written at `docs/map/features.md` (workspace-relative).
@@ -19,7 +19,7 @@
 * The identity to keep: **(1) the invite link *is* the key (accountless E2E), (2) protected servers (cryptographic
   kick/ban, write-token gate, expiring invites), (3) per-channel keys / readership by cryptography.**
 * The biggest single removal win is not one feature but a cluster: **appearance/effects/message-style/theme-editor**
-  (~6,000 lines across `theme.js`, `app.js`, `style.css`, including 5 effect themes, 10-stripe gradients, 14 backdrop
+  (~6,000 lines across `theme.js`, `app.js`, `style.css`, including 5 effect themes, 10-colour gradients, 14 backdrop
   patterns, message bubbles, message cards, channel/member cards, scrollbar styling, UI icon set, and a Windows-tray
   style composer drawer). Cut that cluster and the product shrinks by ~16% without losing one conversation.
 * **Caveat honesty check:** this is *not* a rewrite estimate. It is the estimated size of code that survives a fork
@@ -40,13 +40,13 @@
 | [`upstream-hive/style.css`](../../upstream-hive/style.css) | 3,853 lines | per-feature styling (counted where a feature is mostly CSS) |
 | [`upstream-hive/theme.js`](../../upstream-hive/theme.js) | 1,964 lines | theme tokens/presets, effects format, message style format, backgrounds |
 | [`upstream-hive/index.html`](../../upstream-hive/index.html) | 204 lines | shells, CSP; `qr.js` 265 lines; `sw.js` 18; `config.js` 14 |
-| [`upstream-hive/mcp/hive-mcp.mjs`](../../upstream-hive/mcp/hive-mcp.mjs) | 4,861 lines | 47 MCP tools (Claude bridge) + replay of the whole app security model |
+| [`upstream-hive/mcp/hive-mcp.mjs`](../../upstream-hive/mcp/hive-mcp.mjs) | 4,861 lines | 39 MCP tools (Claude bridge) + replay of the whole app security model |
 | [`upstream-hive/tools/`](../../upstream-hive/tools/) | 8,584 lines total | Claude bot 1,458; Jira bot 818; claude-channel 291; demo users 751; bot presence 154; deploy/serve-dev |
-| 16 `setup-*.sql` files | 2,366 lines | database side: core table, storage, accounts, protected servers, disappearing, view-once, friends, block, clear, reset, notes, trusted, hardening |
+| 15 setup SQL files + `reset-everything.sql` | 2,366 lines | database side: core table, storage, accounts, protected servers, disappearing, view-once, friends, block, clear, reset, notes, trusted, hardening |
 
 Inventory totals the current product: **37,855 lines** of app code (app + theme + CSS + html + qr + sw + config) plus
 **2,366 lines of SQL** and **8,584 lines of MCP/bot tooling**, excluding **~7,700 lines of tests**. app.js alone is
-**31,537 lines**, i.e. a third of a million characters in a single file — which is exactly why the feature list needs a
+**31,537 lines**, i.e. over two million characters in a single file — which is exactly why the feature list needs a
 removal plan.
 
 Method: read README/HANDOFF/report index in full; map every major app.js section to a line range; grep for the main
@@ -146,7 +146,7 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | S1 | Server lifecycle: create / join / leave / rail | Create server or DM-like server, switch, leave; rail button, unread ordering, pending-join icons | **M 195** — `server lifecycle` (`app.js:2523–2718`), `leaveServer` (`:2608`), `saveServers` | identity, M1 | **CORE** | No servers. |
 | S2 | Channel list: create/edit/delete, categories, order, drag-and-drop, collapse/resize | Sidebar tree with categories, drag reorder, channel list resize/collapse | **M ~355** — `channel sidebar` (`app.js:10396–10579`), collapse/resize (`:10579–10751`), navigation (`:11453–11508`) | S1 | **CORE** | Navigation and channel management collapse. |
 | S3 | Invite links + create-invite dialog | Every invite button opens one dialog: expiry (30 min–never), max uses (1–1000), opens-channel, revoke; server/channel invites | **L ~500** — `invites` (`app.js:4340–4438`), `invite dialog` (`:4438–4696`), `invTerms`; `setup-servers.sql` | protected servers | **CORE** | No growth path; the link becomes a permanent key hole. |
-| S4 | Join flow: invite asks first, pending joins/lobby, approval | Link opened in URL/click/wizard asks before joining; nothing sent before Join; pending joins wait for a member to let in; manual approval | **L ~265** — `newcomer's side` (`app.js:4696–4883`), `joinDialog`, `lobbyCatchUp`, `inviteAsk` | S3, M1 | **CORE** | Joining breaks; a protected invite is opened/used too early; address-bar secret left visible. |
+| S4 | Join flow: invite asks first, pending joins/lobby, approval | Link opened in URL/click/wizard asks before joining; nothing sent before Join; pending joins wait for a member to let in; manual approval | **M ~265** — `newcomer's side` (`app.js:4696–4883`), `joinDialog`, `lobbyCatchUp`, `inviteAsk` | S3, M1 | **CORE** | Joining breaks; a protected invite is opened/used too early; address-bar secret left visible. |
 | S5 | Invite QR codes | QR encoder + dialog/share for invite links | **M 265** (`upstream-hive/qr.js`) + `qrDialog` (`app.js:4392`) | S3 | **KEEP-V2** | Sharing UX only; links still work. |
 | S6 | Server settings shell | Full-screen settings: Overview, Emoji, Welcome, Roles, Members, Invites, Bans, Audit, Privacy, Bots/Plugins tabs; settings search | **M 261** — `server settings dialog` (`app.js:5407–5668`), `openServerSettings` | S1, R2 | **CORE** | No admin UI at all. |
 | S7 | Channel settings | Overview (name/topic/type), permissions, access, AI; one Save for channel-feature fields | **M ~350** — `channel settings` (`app.js:5668–5838`), `renderChannelSettings`, options save (`:6281–6372`) | S2, R2 | **CORE** | Channels cannot be configured. |
@@ -162,7 +162,7 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | S17 | Clear a channel | Moderator clears every message of a channel via signed `channel-clear`, with confirm; DB delete with `setup-clear.sql` | **M 190** + `setup-clear.sql` 85 — `clearing a channel` (`app.js:24961–25151`) | S7, `setup-clear.sql`, protected servers | **KEEP-V2** | Cleared messages reappear for everyone (clear events ignored) and rows stay in DB — data-loss-shaped regression. |
 | S18 | Encrypting open (plaintext) channels | One-way conversion of a deprecated plaintext channel to encrypted with history deletion option | **M 201** — `encrypting an open channel` (`app.js:25151–25352`), `rowPlain`, `channel-encrypt` events | channel keys, `setup-clear.sql`, AI modes | **CUT** | Existing plaintext channels stay plaintext forever; no migration path (fresh v1 should refuse to create them). |
 | S19 | Claim a legacy unprotected server | One-time claim path giving an old server an owner and protected mode | **S 89** — `claiming a legacy server` (`app.js:3708–3797`) | protected servers | **CUT** | Old unprotected servers cannot be adopted. Acceptable in a fresh v1. |
-| S20 | Ownership transfer / delete server | Owner token holder transfers ownership or deletes the server and its rows/invites | **S/M ~100** — part of `protected servers` (`app.js:4883–5087`), `hive_server_set_owner`, deletes | protected server tokens | **CORE** | Owner is stuck; servers cannot be wound down. |
+| S20 | Ownership transfer / delete server | Owner token holder transfers ownership or deletes the server and its rows/invites | **M ~100** — part of `protected servers` (`app.js:4883–5087`), `hive_server_set_owner`, deletes | protected server tokens | **CORE** | Owner is stuck; servers cannot be wound down. |
 | S21 | Server icon & banner | Encrypted server icon/banner via Server settings, server-key encrypted, rendered on rail/cards | **M ~150** — `app.js:5602`, picture code `:8728–8919` | files, server key | **CUT** | Cosmetic; initials fallback. (Also undocumented in README.) |
 
 ### 4.3 Members, roles, permissions
@@ -180,15 +180,15 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | R9 | Member list tabs + Add/Remove from channel | "In #channel" / "Others" tabs; one-click channel override from a member row | **M 168** — member tabs (`app.js:11285–11324`), add/remove (`:11324–11453`) | S12, S8 | **CUT** | Convenience only; channel Access tab still does the same. |
 | R10 | Kick / ban / timeout | Real kick/ban in protected servers (rekeys), honest-client timeouts; ban list | **M ~150** — in governance + protected (`app.js:2718–3072`, `:3797–5087`, `:7157–7174`), `hive_moderate` on MCP side | R1, protected server tokens | **CORE** (timeout honest-only) | No moderation; removed member keeps key until a rotation; bans list gone. |
 | R11 | Warnings (`/warn`, `/warnings`, `/unwarn`) | Signed warning events with reasons, panel, notices, audit lines | **M 254** — `warnings` (`app.js:7365–7619`) | R2, signed replay | **CUT** | Warning events ignored; audit/notices gone. |
-| R12 | Presence statuses: online/idle/dnd/invisible | Status picking, DND silences, invisible hides | **M 83** — `your status` (`app.js:14729–14812`), presence payloads | M25 | **KEEP-V2** | Everyone online; no DND; presence still works. |
+| R12 | Presence statuses: online/idle/dnd/invisible | Status picking, DND silences, invisible hides | **S 83** — `your status` (`app.js:14729–14812`), presence payloads | M25 | **KEEP-V2** | Everyone online; no DND; presence still works. |
 | R13 | Custom status text + emoji | A short line under your name, optional expiry | **S 55** — `custom status` (`app.js:14812–14867`) | R12 | **CUT** | Custom lines ignored. |
 
 ### 4.4 Privacy (disappearing / view-once / blocking / local-privacy features)
 
 | # | Feature | What it is | Size & main code | Depends on | Class | If removed, what breaks |
 |---|---|---|---|---|---|---|
-| P1 | Disappearing messages | Per-channel timer + per-message timer, signed `exp`, live removal, DB `expires_at` + `hive_sweep()` | **L 377** (`app.js:18875–19252`) + `setup-disappearing.sql` 137 | M1, `setup-disappearing.sql` | **CORE** | Timers ignored; rows stay in DB; "disappear" promise broken. |
-| P2 | View-once mode | Server setting: message disappears once every eligible member has seen it; seen rows, fallback at 1/7 d | **M/L 284** (`app.js:19675–19959`) + `setup-viewonce.sql` 109 | P1, M7, `setup-viewonce.sql` | **KEEP-V2** | Seen rows/expiry early-delete ignored; privacy regression but no crash. |
+| P1 | Disappearing messages | Per-channel timer + per-message timer, signed `exp`, live removal, DB `expires_at` + `hive_sweep()` | **M 377** (`app.js:18875–19252`) + `setup-disappearing.sql` 137 | M1, `setup-disappearing.sql` | **CORE** | Timers ignored; rows stay in DB; "disappear" promise broken. |
+| P2 | View-once mode | Server setting: message disappears once every eligible member has seen it; seen rows, fallback at 1/7 d | **M 284** (`app.js:19675–19959`) + `setup-viewonce.sql` 109 | P1, M7, `setup-viewonce.sql` | **KEEP-V2** | Seen rows/expiry early-delete ignored; privacy regression but no crash. |
 | P3 | View-once attachments | "1 View once" on photo/video/text file; opened once, gone for everyone after last viewer opens | **M 200** — `view-once attachments` (`app.js:20096–20296`), `vf` payloads, `seen o:1` | P2, files, P1 SQL | **KEEP-V2** | View-once files appear as normal encrypted attachments and lose their shortcut expiry. |
 | P4 | Edit history | Server setting (off): "(edited)" becomes clickable, earlier versions shown; privacy warning | **M 137** — `edit history` (`app.js:19959–20096`), `s.eh`/`ehLog`, `edithist` setting | M1 edit rows, R1 | **CUT** | Earlier versions hidden again; edits still stored (they always were). |
 | P5 | Notes to self | Private chat with yourself, encrypted with the account vault key; normal + hidden tier (second password, PBKDF2 600k) + flashlight; files | **L 926** (`app.js:23730–24656`) + `setup-notes.sql` 111 + storage | accounts/vault, files, `setup-notes.sql` | **CUT-AND-SELL** | Existing notes become inaccessible (user data loss on removal); DB table orphaned. Needs a migration/export if cut. |
@@ -196,7 +196,7 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | P7 | DM/friend privacy settings | Who can DM you / send friend requests (everyone, friends-of-friends, shared servers, nobody) | **S ~32** — `privacy` (`app.js:23257–23289`), `prefs.dmFrom`/`frFrom` | accounts, M20 | **KEEP-V2** | Defaults apply; unwanted requests possible. |
 | P8 | Hive reset | Global reset count; devices notice and wipe local accounts/servers; reset notice | **M 220** (`app.js:30476–30696`) + `setup-reset.sql` 63 + `reset-everything.sql` 111 | `setup-reset.sql` | **CUT** | No coordinated wipe; stale clients keep old data; operational only. |
 | P9 | Trusted accounts + Hive managers + 50 MB big files | Manager flag lifts limits; one-time tickets for files over 10 MB; audit of trust; quotas | **M ~283** + `setup-trusted.sql` 301 — trusted accounts (`app.js:1350–1633`), `hive-big` bucket | accounts, storage, `setup-trusted.sql` | **CUT** | Limits stay at normal; managers can't lift them; no 50 MB uploads. Admin-only tooling. |
-| P10 | Guest tabs | Tab-only identity that leaves nothing after close (sessionStorage) | **S/M ~60** of wizard code — `GUEST_PRE`, guest strip | setup wizard | **CUT** | Guest use becomes "device identity" (persistent). Niche. |
+| P10 | Guest tabs | Tab-only identity that leaves nothing after close (sessionStorage) | **S ~60** of wizard code — `GUEST_PRE`, guest strip | setup wizard | **CUT** | Guest use becomes "device identity" (persistent). Niche. |
 
 ### 4.5 Files and media
 
@@ -205,7 +205,7 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | F1 | Encrypted attachments | Paste/drag/📎 files up to 10 MB, AES-encrypted per file in the `hive` bucket; decrypt all clients | **M ~210** — `files` (`app.js:9697–9830`), `composer attachments` (`:9830–9908`), `uploadFile`, `fileBytes`, `renderFiles` | `setup-storage.sql` 20, M1 | **CORE** | No file sharing; custom emoji/voice/profile images/notes files depend on the same path. |
 | F2 | Image viewer | Full-screen image view with zoom/pan, Esc/click close | **S ~50** — `closeViewer` (`app.js:9828`), viewer CSS | F1 | **CORE** | Images open in a new browser tab instead (usable fallback). |
 | F3 | File previews | Inline preview for text/log/md/json/csv/code (safe text only), audio player, muted video, PDF open; lazy/Show more | **M 245** — `file previews` (`app.js:29189–29434`), `filePreview`, `fpKind`, `fpWatch` | F1 | **KEEP-V2** | Files become download cards. Big quality-of-life loss on a chat app. |
-| F4 | Voice messages | Recorder (5 min), encrypted attachment, waveform player, 1×–2× speed, no autoplay | **L 381** — `voice messages` (`app.js:21596–21977`), `voiceStart/Stop/Send/Player` | F1, M1 | **KEEP-V2** | Voice files still download as attachments; no recorder/player. |
+| F4 | Voice messages | Recorder (5 min), encrypted attachment, waveform player, 1×–2× speed, no autoplay | **M 381** — `voice messages` (`app.js:21596–21977`), `voiceStart/Stop/Send/Player` | F1, M1 | **KEEP-V2** | Voice files still download as attachments; no recorder/player. |
 | F5 | Voice transcripts | Plugin permissions `voice:transcribe`/`voice:attach`: transcript button and live transcript while recording | **M ~270** — transcripts (`app.js:21977–22262`) + external plugin | plugins, F4, on-device speech | **CUT-AND-SELL** | Transcript buttons disappear; nothing else affected. |
 | F6 | GIFs | KLIPY/Giphy search panels, paste-a-link rendering, favorites | **M 409** — `GIFs` (`app.js:2114–2523`), `openGifs`, `sendGif`, search via external APIs (`config.js` keys) | external APIs + CSP (`index.html`), M1 | **CUT-AND-SELL** | GIF search gone; pasted GIF links still render as links (and inline image links still show as pictures). |
 | F7 | Custom server emoji | Up to 50 pictures per server, Manage emoji permission, `<:name:id>` tokens, picker section | **M 249** — `custom server emoji` (`app.js:25352–25601`), `cemoMsg`, `srvEmoji` | F1/storage, R2, R1 bits | **CUT-AND-SELL** | Tokens render raw/broken; picker section gone; good standalone server add-on. |
@@ -225,13 +225,13 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 
 | # | Feature | What it is | Size & main code | Depends on | Class | If removed, what breaks |
 |---|---|---|---|---|---|---|
-| A1 | Base theme engine | Preset tokens (system/light/dark + stock themes), contrast-pushed colours, applied in `<head>` before first paint; scrollbar tokens | **M/L ~600** — `upstream-hive/theme.js` tokens/presets/applying (`:22–249`, `:1771–1964`), `applyTheme` (`app.js:10179`), Appearance page (`:16369–16621`) | `theme.js`, prefs | **CORE** | No styling; theme resolution used by every surface. |
+| A1 | Base theme engine | Preset tokens (system/light/dark + stock themes), contrast-pushed colours, applied in `<head>` before first paint; scrollbar tokens | **L ~600** — `upstream-hive/theme.js` tokens/presets/applying (`:22–249`, `:1771–1964`), `applyTheme` (`app.js:10179`), Appearance page (`:16369–16621`) | `theme.js`, prefs | **CORE** | No styling; theme resolution used by every surface. |
 | A2 | Custom themes, share codes, backgrounds | Theme editor with colour wells, `hive-theme:` share codes, gradient/picture backgrounds in IndexedDB, custom theme list (max 20) | **L ~900** — `theme.js` custom themes/backgrounds (`:249–324`, `:1626–1771`), theme editor UI (`app.js:16369–16621` + usMini/usPreview) | A1, IndexedDB | **CUT-AND-SELL** | Custom themes/backgrounds fall back to system; share codes stop importing. Highly separable as a "theme studio". |
 | A3 | Effect themes/effects (fx) | Glow, animated accent gradients (2–10 colours, linear/radial/conic, drift/rotate), 14 backdrop patterns, shimmer/pulse/hover, theme effect modes Full/Calm/Off; built-in Neon Hive, Star Apiary, Honey Glow, Clover Haze, Electric Drone, Glasswing | **L ~1,200** — `theme.js` effects (`:324–1062`), `app.js` Effects editor (`:16786–17232`), CSS effects (`style.css:2967–3746`), reports `fxthemes`/`fxmore` | A1, CSS, `theme.js` | **CUT** | Effects ignored; old themes must fall back safely (keep the format parser fallback). |
 | A4 | Message bubbles + message text style | Chat-app bubbles per side, fill/accent/opacity/glass/corners/tail/width, per-theme message font/size/weight/spacing/colours, personal override | **L ~1,000** — `theme.js` message style (`:1062–1626`), Settings Messages block + preview (`app.js:17232–17692`), CSS (`style.css:3649–3829`) | A1, `theme.js` | **CUT** | Messages render plain; old themes with ms fall back. |
 | A5 | Message cards | One card per message group with avatar/name inside, frosted blur, hover lift; replaces bubbles | **M ~150** — part of ms (`theme.js` cards flag, `app.js:17692`) + CSS `:3750–3829` | A4 | **CUT** | Plain rows; theme falls back. |
 | A6 | Channel-list effects | Channel cards that slide/knock/shed chips, see-through channel list, floating glass card that tilts to the mouse | **M ~350** — `app.js` channel list cards (`:17692–17764`), CSS (`style.css:3370–3419`), theme `CL` table (`theme.js:422–460`) | A1, A3 | **CUT** | Plain list. |
-| A7 | Member-list effects | Member cards, see-through/leaning glass member list | **S/M ~100** — `theme.js` FX_MEM (`:437`), CSS | A1, A3 | **CUT** | Plain member rows. |
+| A7 | Member-list effects | Member cards, see-through/leaning glass member list | **M ~100** — `theme.js` FX_MEM (`:437`), CSS | A1, A3 | **CUT** | Plain member rows. |
 | A8 | Scrollbars | Thin rounded themed scrollbars, no arrows; custom theme thumb colour/width/style/auto-hide | **S ~80** — `theme.js:58–66`, `style.css:2864–2916`, Appearance | A1 | **CUT** | Browser default scrollbars. |
 | A9 | UI icons + Emoji look | ~85 hand-drawn SVG UI icons replacing emoji glyphs, with a settings toggle back to Emoji look | **M ~230** — `UI icons` (`app.js:1107–1299`), ICON_SVG, 85 icons, `style.css:2371–2407` | prefs, index.html spans | **CUT** | Every `icon()` call site must be replaced or buttons render empty (highest-risk cut in appearance). |
 | A10 | Grouped right-click menus | Collapsible sectioned long menus, remembered open sections per menu type | **M 158** — `grouped menus` (`app.js:11825–11983`), `resetMenuSections` | menus | **CUT** | Menus are flat (safe). |
@@ -240,7 +240,7 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | A13 | Accessibility | Text size, reduced motion, high-contrast handling, 4.5:1 enforcement in themes | **S ~40** + CSS — `usAccessibility` (`app.js:16623`), contrast maths (`theme.js:22`), high-contrast CSS | A1 | **KEEP-V2** | Accessibility regressions; keep the contrast maths even if the settings page goes. |
 | A14 | Emoji styles | System / iOS / Discord (Twemoji) emoji rendering, pack loading | **M 136** — `emoji packs` (`app.js:971–1107`), `emojiImg`/`emojify` | none (CDN for Twemoji? shipped inline packs) | **CUT** | One emoji style; messages/reactions still render. |
 | A15 | Motion/transition layer | JS-driven dialog/panel/toast/viewer enter-exit motion helpers | **L 518** — `motion` (`app.js:31020–31538`) + CSS | everywhere | **CUT** | Needs a small `motion.in/out` stub; removing call sites by hand is error-prone. |
-| A16 | Quick appearance dialog + theme preview | Right-click ⚙ quick dialog and live previews in the theme editor | **S/M ~80** — part of Appearance (`app.js:16369–16621`), `usPreview` | A1/A2 | **CUT** | Settings only; no functional break. |
+| A16 | Quick appearance dialog + theme preview | Right-click ⚙ quick dialog and live previews in the theme editor | **S ~80** — part of Appearance (`app.js:16369–16621`), `usPreview` | A1/A2 | **CUT** | Settings only; no functional break. |
 
 ### 4.8 Plugins
 
@@ -260,23 +260,23 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | B2 | AI modes + BOT tags / Mark as bot | User-only (shield) / AI+users (bot) / Open (globe) channel modes; user-only enforced by per-channel keys and bot gating; BOT tags, signed bot-mark | **M 227** — `AI modes` (`app.js:7619–7846`), `aiShut`, `aiBadge`, `bot-mark` events; MCP port | S12 channel keys, protected servers, MCP | **CUT-AND-SELL** (keep the user-only-by-default key machinery in S12) | If bots are cut, remove the UI/events; keep the "no AI keys wrapped" invariant in channel-key code. |
 | B3 | Bot settings page | Server settings → Bots: per-bot abilities (read/post/react/edit/threads/files/@everyone/issues/archive + management), command switches, channels, rate, pause; signed `bot-config`; enforced by every app | **L 651** — `bot settings` (`app.js:7846–8497`), `botWhy`, `botCmdWhy`, MCP mirror | R1, signed replay, MCP | **CUT-AND-SELL** | Bot rows no longer gated: a hostile bot's posts/reactions/edits show as normal (security regression) **if** bots remain. |
 | B4 | Bot approvals | MCP bots ask a person to approve channel/role/moderation/invite/layout changes; signed `bot-proposal`/`bot-proposal-done`, expiry, apply-without-approval, no self-escalation | **M 231** — `bot approvals` (`app.js:8497–8728`), rules shared with MCP; 20+ MCP management tools | B3, B5, signed events | **CUT-AND-SELL** | Without it, a bot with server rights can change things directly (as the MCP server could before). Moot if B5/B6 are cut. Novel, but ~1.5k+ lines for a v1 with no bots. |
-| B5 | MCP server | 4,861-line Node server: 47 tools (read/send/react/edit/search/wait/attachments/join/issues/manage/approve/layout/pin/poll/checklist), signed identities, full protected-server replay, no-poll Realtime waits, egress backoff | **L 5,112** — `upstream-hive/mcp/hive-mcp.mjs` + `realtime.mjs` 251, `mcp/README.md` 44,894 chars | `setup-servers.sql`, identity, external Claude client | **CUT-AND-SELL** | All Claude/AI/bot integrations die; the app is unaffected. The single most sellable artifact. |
+| B5 | MCP server | 4,861-line Node server: 39 tools (read/send/react/edit/search/wait/attachments/join/issues/manage/approve/layout/pin/poll/checklist), signed identities, full protected-server replay, no-poll Realtime waits, egress backoff | **L 5,112** — `upstream-hive/mcp/hive-mcp.mjs` + `realtime.mjs` 251, `mcp/README.md` 44,894 chars | `setup-servers.sql`, identity, external Claude client | **CUT-AND-SELL** | All Claude/AI/bot integrations die; the app is unaffected. The single most sellable artifact. |
 | B6 | Claude bot | Long-running bot member: Claude Code CLI (locked, no tools) or Anthropic API or DeepSeek; mention/reply/every-message triggers; abuse guard, Jev risk gate, forget/pause/status commands; bot settings enforced | **L 1,458** — `upstream-hive/tools/claude-bot.mjs` (+1,021-line tests), `bot-presence.mjs` | B5, B3, identity, external model keys | **CUT-AND-SELL** | Bot member offline; no functional app change. |
 | B7 | Jira/Confluence bot | Polls Atlassian read-only and posts status/comment/page events into channels as its own bot member; catch-up state, burst grouping, /jira lookup | **L 818** — `upstream-hive/tools/jira-bot.mjs` (+515-line tests) | B5, B3, external Atlassian token | **CUT-AND-SELL** | Jira integration dead. One company's integration, not product soul. |
 | B8 | Claude (open/plaintext) channels + encrypt migration + claude-channel tool | Public-key-readable channels deprecated; create hidden behind localStorage; one-way encryption conversion; CLI tool reads/posts | **M ~492** — `Claude channels` README section, `encrypting an open channel` (`app.js:25151–25352`), `tools/claude-channel.mjs` 291 | channel keys, MCP, `setup-clear.sql` | **CUT** | Existing open channels stay readable; no conversion. Fresh v1 should not support them at all. |
 | B9 | Bot presence / signed presence | Bots appear online/idle/DND with status lines via signed Realtime presence; presence signing for everyone | **M ~250** — `tools/bot-presence.mjs` 154 + signed presence in app (`:9572–9634`), reports `botpresence` | M25, identity, B6 | **CUT-AND-SELL** | Bots always offline; people's presence still works (keep signing as Z3). |
-| B10 | Demo users tool | Five scripted "(demo)" people who join a test server and post a fake conversation | **M 751** — `tools/demo-users.mjs` + JSON + tests | MCP code | **CUT** (dev tool) | No demo population; tests needing it break. Keep outside the product. |
+| B10 | Demo users tool | Five scripted "(demo)" people who join a test server and post a fake conversation | **L 751** — `tools/demo-users.mjs` + JSON + tests | MCP code | **CUT** (dev tool) | No demo population; tests needing it break. Keep outside the product. |
 
 ### 4.10 Onboarding and auth
 
 | # | Feature | What it is | Size & main code | Depends on | Class | If removed, what breaks |
 |---|---|---|---|---|---|---|
-| O1 | Device identity without an account | Signing + ECDH key pairs in localStorage; "this device only"; keys referenced by roster/profile; invite secrets never in localStorage-synced form | **L ~450** — `identity and signatures` (`app.js:473–701`), key material, `clearHash` | crypto, localStorage | **CORE** | No identities → messages unsigned, protected servers impossible. |
+| O1 | Device identity without an account | Signing + ECDH key pairs in localStorage; "this device only"; keys referenced by roster/profile; invite secrets never in localStorage-synced form | **M ~450** — `identity and signatures` (`app.js:473–701`), key material, `clearHash` | crypto, localStorage | **CORE** | No identities → messages unsigned, protected servers impossible. |
 | O2 | Setup wizard | First-visit flow: account or device-only/guest, display name, theme, join with invite or create server; re-openable | **M 305** — `guest mode and the setup wizard` (`app.js:24656–24961`), `setupWizard` (`:24780`) | O1, S1, S3 | **CORE** (trim guest/account steps) | First run is a broken blank app. |
-| O3 | Accounts: signup/login/recovery | Username+password (no email), browser-side PBKDF2-SHA256 600k → HKDF auth/vault split, bcrypt on server, recovery code, 15-min lockout, change password | **L ~929** + `setup-accounts.sql` 308 + `setup-accounts-v2.sql` 287 — `accounts` (`app.js:1299–1633`), account dialog | `setup-accounts*.sql`, crypto | **KEEP-V2** | No accounts; DMs/notes/trusted/multi-device all deferred (they already are). |
-| O4 | Account vault + sync + rekey | Identity, server list, settings, GIF favorites encrypted under a vault key; a new device signing in restores everything; identity handover rekey | **L ~1,300** — `Your identity on every device` (`app.js:1633–2114`), server list (`:2114?`… `:1797–2114`), `settings synced` (`:15552–15735`), rekey (`:3390–3644`) | O3, `setup-accounts-v2.sql` | **KEEP-V2** | New device loses servers/identity; rekey-sync path dead; notes/private nicks/DMs depend on it. |
+| O3 | Accounts: signup/login/recovery | Username+password (no email), browser-side PBKDF2-SHA256 600k → HKDF auth/vault split, bcrypt on server, recovery code, 15-min lockout, change password | **M ~430** + `setup-accounts.sql` 308 + `setup-accounts-v2.sql` 287 — `accounts` (`app.js:1299–1633`), account dialog | `setup-accounts*.sql`, crypto | **KEEP-V2** | No accounts; DMs/notes/trusted/multi-device all deferred (they already are). |
+| O4 | Account vault + sync + rekey | Identity, server list, settings, GIF favorites encrypted under a vault key; a new device signing in restores everything; identity handover rekey | **L ~1,300** — `Your identity on every device` (`app.js:1633–2114`), server list (`app.js:1797–2114`), `settings synced` (`:15552–15735`), rekey (`:3390–3644`) | O3, `setup-accounts-v2.sql` | **KEEP-V2** | New device loses servers/identity; rekey-sync path dead; notes/private nicks/DMs depend on it. |
 | O5 | Install as an app (PWA) | Install button/help text per browser, hidden when installed; manifest + service worker | **S ~70** + `manifest.json` + `sw.js` — `install as an app` (`app.js:30696–30762`) | manifest/sw, N1 | **KEEP-V2** | No install prompt; app still runs as a tab. |
-| O6 | Data export/import + Clear local data | Settings → Devices & Data: export/import local data, clear local data (keeps account) | **S/M ~100** — `Devices & Data` (`app.js:16328–16369`) | prefs/localStorage | **KEEP-V2** | No local backup/reset; support burden. |
+| O6 | Data export/import + Clear local data | Settings → Devices & Data: export/import local data, clear local data (keeps account) | **M ~100** — `Devices & Data` (`app.js:16328–16369`) | prefs/localStorage | **KEEP-V2** | No local backup/reset; support burden. |
 | O7 | Demo mode | `?demo=alice` fake database, identities, protected servers, timers — chat between tabs without Supabase | **M ~250** (spread: `demoConn`/`demoRows`/`demoDb`, 214 `DEMO` branches, 15 flags) | none | **CUT** (keep as dev harness) | No offline/demo experience; test tooling must be re-pointed. |
 | O8 | Hive version display | "Which Hive this is" in settings footer (Last-Modified) | **S ~10** — settings footer (`app.js:18038`) | — | **CUT** | Support can't tell versions at a glance. |
 
@@ -285,14 +285,14 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 | # | Feature | What it is | Size & main code | Depends on | Class | If removed, what breaks |
 |---|---|---|---|---|---|---|
 | Z1 | Responsive / mobile layout | 240 px–desktop layout, drawers, container queries, touch targets, phone settings patterns | **L ~800 CSS** — mobile/drawer blocks in `style.css` (`:1760–2139`, etc.) | every UI | **CORE** | Product unusable on phones (Hive is explicitly phone-friendly). |
-| Z2 | Flood brake + DB hardening | 60 rows/10 s per server+room, DB-set timestamps, id indexes, RLS | **S ~165 SQL + 85 app** — `setup-hardening.sql` 106, `setup-flood-fix.sql` 59, client brake (`app.js:719–954`) | `setup-hardening.sql`, `setup-flood-fix.sql` | **CORE (load-bearing)** | Anyone with the public anon key can freeze channels/inboxes with junk rows; timestamps forgeable. |
+| Z2 | Flood brake + DB hardening | 60 rows/10 s per server+room, DB-set timestamps, id indexes, RLS | **M ~250** (165 SQL + 85 app) — `setup-hardening.sql` 106, `setup-flood-fix.sql` 59, client brake (`app.js:719–954`) | `setup-hardening.sql`, `setup-flood-fix.sql` | **CORE (load-bearing)** | Anyone with the public anon key can freeze channels/inboxes with junk rows; timestamps forgeable. |
 | Z3 | Signed presence (anti-impersonation) | Presence payloads signed by identity keys and freshness-checked; unsigned legacy tolerated until first signed | **S ~60** — presence code (`app.js:9572–9634`), reports `botpresence` | identity | **CORE** | Any member with the server key can make anyone look online. |
 | Z4 | In-app back/forward navigation | History stack for channel/server navigation; browser back integration | **S 76** — `back / forward` (`app.js:11508–11584`) | — | **CUT** | Browser back works differently; minor. |
 | Z5 | Quick switcher (Ctrl+K) | Jump to any server/channel/DM by typing | **S 97** — `quick switcher` (`app.js:15227–15324`) | — | **CUT** | No Ctrl+K; mouse navigation only. |
 | Z6 | Keyboard shortcuts + keybind list | Alt+↑/↓, Esc mark read, Ctrl+K etc., read-only shortcut list | **M 151** — `keyboard shortcuts` (`app.js:15324–15475`), keybinds page (`:18024`) | navigation | **CUT** | Power-user keyboard flow lost; no data loss. |
 | Z7 | Language & time formats | Language/time format preferences | **S ~20** — `Language & time` (`app.js:18023`) | prefs | **CUT** | Fixed English/locale formats. |
 | Z8 | Save feedback, toasts, sticky save bar | Busy→`✓ Saved` on buttons, error reasons, sticky footer save bar with unsaved marker | **M ~330 + CSS** — feedback (`app.js:160–242`), save bar (`:242–394`) | every settings form | **CUT** (keep toast/`withFeedback` helpers, drop sticky bar) | Saves feel silent; saves still work. Sticky bar is polish. |
-| Z9 | Deploy pipeline + dev server | GitHub Pages workflow, deploy.mjs progress, serve-dev same-origin plugin hosting | **S ~400** — `.github/workflows/*`, `tools/deploy.mjs`, `tools/serve-dev.mjs` | GitHub Pages | **CUT** (keep a minimal deploy) | Ship flow needs rebuild; not a product feature. |
+| Z9 | Deploy pipeline + dev server | GitHub Pages workflow, deploy.mjs progress, serve-dev same-origin plugin hosting | **M ~400** — `.github/workflows/*`, `tools/deploy.mjs`, `tools/serve-dev.mjs` | GitHub Pages | **CUT** (keep a minimal deploy) | Ship flow needs rebuild; not a product feature. |
 
 ---
 
@@ -301,7 +301,7 @@ Removal risk is "what breaks if deleted", not "how hard is the diff".
 ### 5.1 The 5 features carrying 80% of the product's value
 
 1. **Encrypted channel messaging (M1 + M2/M3/M4/M25)** — send, read, reply, edit, react, see who's online, in
-   realtime. This is 80% of every user's day. If only this surprised no one.
+   realtime. This is most of every user's day and should surprise no one as the top item.
 2. **Servers + channels + categories + the rail (S1/S2)** — the structure that makes it a *place* rather than a chat
    log. The server/channel tree is the product's spine.
 3. **Invite links + protected-server security (S3/S4 + S6 + R1 + Z2)** — the way people get in, and the reason they
@@ -332,9 +332,9 @@ deliberately wide because hooks cross-cut (see Appendix B).
 | Share of today's product code | 100% | **~34%** | **~66%** |
 
 Rules of thumb for the estimate:
-* CORE drops: all appearance/effects/cards/theme-editor/message-style (~6k), plugins platform (~3.6k), AI/MCP/bots
-  (~4k in app + 8.6k external tools), DMs/accounts/vault (~3.4k), Notes/trusted (~1.2k), issues/polls/checklists/dice/
-  send-later/edit-history/checklists (~1.5k), and the other CUT rows (~8k), plus their CSS.
+* CORE drops: all appearance/effects/cards/theme-editor/message-style (~6k), plugins platform (~3.6k), AI modes/bots/AI bridge
+  (~1.4k in app) plus the MCP/bot tools (8.6k external), DMs/accounts/vault (~3.4k), Notes/trusted (~1.2k), issues/polls/checklists/dice/
+  send-later/edit-history (~1.7k), and the other CUT rows (~8k), plus their CSS.
 * CORE keeps the irreducible security engine: protected servers (~1.3k), permission/governance replay (~0.7k),
   channel-key machinery (~0.6k), crypto/identity (~0.45k), the DB SQL (~0.9k).
 * CORE+V2 adds the things users expect to be "complete": threads (+0.75k), DMs/accounts (+~3.7k), receipts/seen
@@ -513,7 +513,7 @@ Security/event-key greps used: `sendSealed`, `sendOptimistic`, `handleRowInner`,
 `wrapKey`, `hive_post`, `hive_invite`, `hive_channel_clear`, `authorize`, `applyGov`, `gateEvent`, `authHist`,
 `ckRotate`, `ckAllowed`, `botWhy`, `botCfgWhy`, `channel-encrypt`, `role-self`, `bot-proposal`, `vm.expires_at`.
 Feature greps: `voice`, `filePreview`, `checklist`, `pollTally`, `dice`, `issueOf`, `laterHold`, `viewonce`, `vo`,
-`hihist`/`edithist`, `notesSend`, `inboxSend`, `grpInvite`, `dmDbBlock`, `cemoMsg`, `cuRun` (absent — plugin-side),
+`edithist`, `notesSend`, `inboxSend`, `grpInvite`, `dmDbBlock`, `cemoMsg`, `cuRun` (absent — plugin-side),
 `plRpc`, `plGallery`, `srvBots`, `baPage`, `aiGenerate`, `setupWizard`, `installApp`, `resetNotice`.
 
 ## 9. Appendix D — documentation/code inconsistencies worth fixing in a v1
@@ -521,7 +521,7 @@ Feature greps: `voice`, `filePreview`, `checklist`, `pollTally`, `dice`, `issueO
 * README: 1,086 lines and still growing; a v1 README should be ~150 lines (how it works, setup, security model).
 * README setup list references `setup-notes.sql` but does not include it as a numbered step; `setup-notes.sql` and
   `setup-trusted.sql` have no dated implementation report.
-* Task/doc claims of "81 dated feature docs" and "877-line README" are stale: **73 reports + index**, **1,086 lines**.
+* Quoted figures of "81 dated feature docs" and "877-line README" are stale: **73 reports + index**, **1,086 lines**.
 * app.js is 31,537 lines, not the 31,103 the docs cite (grew after the count was written).
 * HANDOFF was written "as of 20 Nov" but its DB table includes 1 Dec additions — the handoff is doing two jobs
   (current state and history) and has drifted; a v1 should have a short `HANDOFF` and an `ARCHITECTURE` doc instead.

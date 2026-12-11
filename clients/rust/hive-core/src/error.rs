@@ -19,6 +19,12 @@ pub enum Error {
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// Key derivation, sealing or unsealing failed. Deliberately vague at the
+    /// boundary: a decryption failure must not tell an attacker *which* check
+    /// failed (wrong key, wrong aad, or tampered ciphertext all look alike).
+    #[error("crypto: {0}")]
+    Crypto(String),
+
     #[error("not implemented yet: {0}")]
     Unimplemented(&'static str),
 }
