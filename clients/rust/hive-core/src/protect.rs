@@ -128,6 +128,7 @@ pub async fn protect_existing(
         &recipients,
         1,
         &new_key_b64,
+        &identity.uid(),
         Some(&manage),
         Some(&owner),
     )?;
@@ -195,80 +196,128 @@ pub async fn rotate(
     members: &[(String, Vec<u8>)],
     exclude: &[String],
 ) -> Result<u32> {
-    // The database is the authority on the epoch, not this client's key ring. A
-    // device whose key event was lost (or which joined mid-rotation) can be one or
-    // more versions behind; rotating from a stale base is what produces "someone
-    // else just made a new one" and leaves the server half-keyed.
-    let info = rest.server_info(&server.keys.pid).await?;
-    let db_epoch = info.epoch;
-    let current = db_epoch.max(ring.current.max(1));
-    let next = current + 1;
+    let cur0 = ring.current;
+    let e = cur0 + 1;
 
-    let manage = ring
-        .manage
-        .get(&current)
-        .or_else(|| ring.manage.values().next())
-        .ok_or_else(|| {
-            Error::Unsupported(
-                "no manage token for this server: this device cannot rotate its key".into(),
-            )
-        })?
-        .clone();
+    if cur0 >= 1 && !ring.has(cur0) {
+        return Err(Error::Unsupported(
+            "You don't have the current server key.".into(),
+        ));
+    }
+
+    // Authorisation: the manage token for the current version, else the owner token.
+    // A repair can follow a rotation whose manage token changed with it, which is why
+    // both are tried in turn (upstream does the same).
+    let auths: Vec<String> = [ring.manage.get(&cur0).cloned(), ring.owner.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    if auths.is_empty() {
+        return Err(Error::Unsupported(
+            "no manage or owner token for this server: this device cannot rotate its key".into(),
+        ));
+    }
+
+    // The database's key counter. When it is ahead of the newest key event, a key
+    // change never finished (its author closed between the database and the key
+    // event): nobody got that key, the database refuses every post, and this rotation
+    // has to go past it rather than collide with it (upstream `orphanedRotation`).
+    let exp = ring.db_epoch.max(ring.current);
+    let mut pe = exp + 1;
+
+    if let Ok(info) = rest.server_info(&server.keys.pid).await {
+        if info.epoch > exp {
+            // A key event can lag the database by a moment, so look twice.
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            if let Ok(again) = rest.server_info(&server.keys.pid).await {
+                if again.epoch > exp {
+                    pe = again.epoch + 1;
+                }
+            }
+        }
+    }
 
     let new_key = random_key()?;
     let new_key_b64 = b64u(&new_key);
     let write_token = hkdf_hex(&new_key, "hive/write/v2");
+    let new_manage = random_token()?;
 
-    rest.rpc(
-        "hive_server_rotate",
-        &json!({
-            "p_server": server.keys.pid,
-            "p_auth": manage,
-            "p_epoch": next,
-            "p_write_hash": token_hash(&write_token),
-            "p_manage_hash": token_hash(&manage),
-        }),
-    )
-    .await?;
+    let mut last_error = None;
+    let mut rotated = false;
 
-    // The previous key sealed under the new one, so a member who joins later can
-    // walk back through the chain (upstream `hive/prev`). When this device is
-    // repairing a half-rotated server it does not hold the previous version, and
-    // then there is nothing honest to seal — the field is omitted rather than filled
-    // with an empty key that would unlock nothing.
-    let previous_key = ring.key(current).map(|k| b64u(k));
-    let prev_aad = format!("hive/prev|{}|{}", server.id(), next);
-    let prev = match &previous_key {
-        Some(previous) => Some(crate::crypto::seal(
+    for auth in &auths {
+        let result = rest
+            .rpc(
+                "hive_server_rotate",
+                &json!({
+                    "p_server": server.keys.pid,
+                    "p_auth": auth,
+                    "p_epoch": pe,
+                    "p_write_hash": token_hash(&write_token),
+                    "p_manage_hash": token_hash(&new_manage),
+                }),
+            )
+            .await;
+
+        match result {
+            Ok(_) => {
+                rotated = true;
+                break;
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+
+    if !rotated {
+        return Err(last_error.unwrap_or_else(|| {
+            Error::Unsupported("the server refused the key change".into())
+        }));
+    }
+
+    // The previous key sealed under the new one, so a member who joins later can walk
+    // back through the chain (`hive/prev`). Only from the second version, and only
+    // when this device actually holds the previous key.
+    let prev = if e >= 2 && ring.has(cur0) {
+        let prev_aad = format!("hive/prev|{}|{}", server.id(), e);
+        let old = b64u(ring.key(cur0).expect("checked above"));
+        Some(crate::crypto::seal(
             &new_key,
             &prev_aad,
-            &serde_json::to_vec(&json!({ "k": previous }))?,
+            &serde_json::to_vec(&json!({ "k": old }))?,
             false,
-        )?),
-        None => None,
+        )?)
+    } else {
+        None
     };
 
     let recipients = reachable(members, identity, exclude);
-
     let wraps = wrap_for(
         server,
         identity,
         &recipients,
-        next,
+        e,
         &new_key_b64,
-        Some(&manage),
+        &identity.uid(),
+        Some(&new_manage),
         None,
     )?;
 
     let mut obj = Map::new();
     obj.insert("k".into(), json!("keys"));
-    obj.insert("e".into(), json!(next));
+    obj.insert("e".into(), json!(e));
     obj.insert("rot".into(), json!(true));
     obj.insert("epk".into(), json!(wraps.epk));
     obj.insert("w".into(), Value::Array(wraps.w));
     obj.insert("kid".into(), json!(key_id(&new_key_b64)));
+
     if let Some(prev) = prev {
         obj.insert("prev".into(), json!({ "iv": prev.iv, "ct": prev.ct }));
+    }
+
+    // The database counter only appears when it differs from the key version.
+    if pe != e {
+        obj.insert("de".into(), json!(pe));
     }
 
     let event = new_key_event(
@@ -283,7 +332,7 @@ pub async fn rotate(
     rest.insert(server.id(), server.meta_room(), &event.iv, &event.ct)
         .await?;
 
-    Ok(next)
+    Ok(e)
 }
 
 fn random_key() -> Result<[u8; 32]> {
@@ -309,12 +358,18 @@ struct Wraps {
 /// One ephemeral key per event (upstream `makeWraps`): every recipient derives the
 /// same wrap key from it plus their own ECDH key. The label carries the uid, so a
 /// wrap cannot be replayed to another member.
+///
+/// The manage and owner tokens are privileged: the reference app wraps `m` only to
+/// moderators and `o` only to the owner. Without a roles model this client cannot
+/// tell who those are, so it wraps them to `privileged` only — itself — rather than
+/// handing every member the ability to rotate the key and revoke invites.
 fn wrap_for(
     server: &ServerSecret,
     _identity: &Identity,
     members: &[(String, Vec<u8>)],
     epoch: u32,
     key_b64: &str,
+    privileged: &str,
     manage: Option<&str>,
     owner: Option<&str>,
 ) -> Result<Wraps> {
@@ -329,11 +384,14 @@ fn wrap_for(
         let mut inner = Map::new();
         inner.insert("e".into(), json!(epoch));
         inner.insert("k".into(), json!(key_b64));
-        if let Some(m) = manage {
-            inner.insert("m".into(), json!(m));
-        }
-        if let Some(o) = owner {
-            inner.insert("o".into(), json!(o));
+
+        if uid == privileged {
+            if let Some(m) = manage {
+                inner.insert("m".into(), json!(m));
+            }
+            if let Some(o) = owner {
+                inner.insert("o".into(), json!(o));
+            }
         }
 
         let plaintext = serde_json::to_vec(&Value::Object(inner))?;
@@ -406,6 +464,7 @@ mod tests {
             &[(me.uid(), me.ecdh_public_bytes())],
             1,
             "dGhlLWtleQ",
+            &me.uid(),
             Some("manage-token"),
             Some("owner-token"),
         )

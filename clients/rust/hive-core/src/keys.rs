@@ -45,6 +45,13 @@ pub struct KeyRing {
     pub owner: Option<String>,
     /// Highest epoch with a key, which is what new rows must be sealed with.
     pub current: u32,
+    /// The database's key counter, as the last key event described it.
+    ///
+    /// Usually the same as [`Self::current`]. They differ after a reset that repaired
+    /// a key change which never finished: the database had moved ahead on its own, so
+    /// the new key event carries `de` (the database's counter) separately from `e`
+    /// (the key version this client will use). See upstream PR #21.
+    pub db_epoch: u32,
     /// The epoch-0 write token, derived straight from the secret
     /// (`hive/write/v2/e0`). Not a function of the key, which is why it is stored.
     pub wt0: String,
@@ -136,6 +143,10 @@ impl KeyRing {
                 continue;
             };
 
+            let is_rotation = event.get("rot").and_then(Value::as_bool).unwrap_or(false);
+            // The database's counter, when a reset repaired an unfinished key change.
+            let wire_db_epoch = event.get("de").and_then(Value::as_u64).map(|v| v as u32);
+
             match unwrap_for(identity, &server.keys.pid, epk, wrap) {
                 Ok((e, key, manage, owner)) => {
                     ring.epochs.insert(e, key);
@@ -145,6 +156,12 @@ impl KeyRing {
                     if owner.is_some() {
                         ring.owner = owner;
                     }
+
+                    ring.db_epoch = match kind {
+                        "protect" => e,
+                        _ if is_rotation => wire_db_epoch.unwrap_or(e),
+                        _ => ring.db_epoch,
+                    };
                 }
                 Err(_) => skipped += 1,
             }
