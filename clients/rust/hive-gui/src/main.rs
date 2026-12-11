@@ -26,7 +26,7 @@ use hive_core::settings::{
     channel_event, channels_from_log_with, make_channel, server_name_event, Channel,
 };
 
-use theme::*;
+use theme::Palette;
 
 fn main() -> eframe::Result<()> {
     // Headless proof that this binary can read a server, for machines with no
@@ -45,16 +45,18 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 720.0])
             .with_min_inner_size([620.0, 460.0])
-            .with_title("Hive Light"),
+            .with_title("Hive Lite"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Hive Light",
+        "Hive Lite",
         options,
         Box::new(|cc| {
-            theme::apply(&cc.egui_ctx);
-            Ok(Box::new(HiveApp::new(cc)))
+            let theme_name = load_theme_name();
+            let palette = Palette::by_name(&theme_name);
+            theme::apply(&cc.egui_ctx, &palette);
+            Ok(Box::new(HiveApp::new(cc, palette, theme_name)))
         }),
     )
 }
@@ -184,6 +186,12 @@ struct HiveApp {
     realtime: Option<hive_core::realtime::Realtime>,
     /// A live row arrived for the open channel; refetch when the UI is free.
     live_dirty: bool,
+    /// On a narrow window the channel list collapses behind this.
+    side_open: bool,
+
+    /// The colours currently in use, and the name to persist.
+    palette: Palette,
+    theme_name: String,
 
     // server settings
     settings_open: bool,
@@ -201,7 +209,7 @@ struct HiveApp {
 }
 
 impl HiveApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, palette: Palette, theme_name: String) -> Self {
         let config = SupabaseConfig::from_env().expect(
             "set HIVE_SUPABASE_URL and HIVE_SUPABASE_KEY before launching the client",
         );
@@ -236,6 +244,9 @@ impl HiveApp {
             invite: None,
             realtime: None,
             live_dirty: false,
+            side_open: true,
+            palette,
+            theme_name,
             settings_open: false,
             rename_input: String::new(),
             new_channel_input: String::new(),
@@ -371,7 +382,7 @@ impl HiveApp {
                     &rest,
                     &identity,
                     &link,
-                    "Hive Light",
+                    "Hive Lite",
                     10,
                     std::time::Duration::from_secs(3),
                 )
@@ -843,6 +854,27 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
+/// The chosen theme name, stored beside the identity.
+fn theme_path() -> std::path::PathBuf {
+    identity_store::default_path().with_file_name("theme")
+}
+
+fn load_theme_name() -> String {
+    std::fs::read_to_string(theme_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Honey".to_string())
+}
+
+fn save_theme_name(name: &str) {
+    let path = theme_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, name);
+}
+
 /// Read the OS clipboard as text, for the Paste buttons.
 fn paste_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
@@ -856,17 +888,21 @@ fn load_or_create_identity() -> Identity {
 
 // ---------------------------------------------------------------- widgets
 
-/// The app's primary button: honey fill, dark label.
-fn primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
+/// The app's primary button: accent fill, contrasting label.
+fn primary(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).color(ON_ACCENT).strong())
-            .fill(ACCENT)
-            .min_size(egui::vec2(ui.available_width().min(140.0), 30.0)),
+        egui::Button::new(
+            RichText::new(label)
+                .color(palette.on_accent)
+                .strong(),
+        )
+        .fill(palette.accent)
+        .min_size(egui::vec2(ui.available_width().min(140.0), 30.0)),
     )
 }
 
-fn label_small(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).small().color(MUTED));
+fn label_small(ui: &mut egui::Ui, palette: &Palette, text: &str) {
+    ui.label(RichText::new(text).small().color(palette.muted));
 }
 
 // ---------------------------------------------------------------- ui
@@ -1018,41 +1054,41 @@ impl HiveApp {
 
     fn landing(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(self.palette.bg))
             .show(ui, |ui| {
                 ui.add_space((ui.available_height() * 0.12).max(16.0));
 
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(520.0);
-                    ui.label(RichText::new("Hive").size(44.0).strong().color(ACCENT));
+                    ui.label(RichText::new("Hive Lite").size(44.0).strong().color(self.palette.accent));
                     ui.label(
                         RichText::new("encrypted chat · the key is in the invite link")
-                            .color(MUTED),
+                            .color(self.palette.muted),
                     );
 
                     ui.add_space(26.0);
 
                     egui::Frame::NONE
-                        .fill(BG_2)
-                        .stroke(egui::Stroke::new(1.0, LINE))
+                        .fill(self.palette.bg2)
+                        .stroke(egui::Stroke::new(1.0, self.palette.line))
                         .corner_radius(12)
                         .inner_margin(egui::Margin::same(22))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
 
-                            label_small(ui, "CREATE A SERVER");
+                            label_small(ui, &self.palette, "CREATE A SERVER");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.create_name)
                                     .hint_text("name it something")
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(6.0);
-                            if primary(ui, "Create").clicked() {
+                            if primary(ui, &self.palette, "Create").clicked() {
                                 self.create_server();
                             }
 
                             ui.add_space(20.0);
-                            label_small(ui, "OPEN AN INVITE");
+                            label_small(ui, &self.palette, "OPEN AN INVITE");
                             ui.horizontal(|ui| {
                                 let width = (ui.available_width() - 72.0).max(120.0);
                                 ui.add_sized(
@@ -1078,21 +1114,21 @@ impl HiveApp {
                     ui.add_space(16.0);
 
                     egui::Frame::NONE
-                        .fill(BG_2)
-                        .stroke(egui::Stroke::new(1.0, LINE))
+                        .fill(self.palette.bg2)
+                        .stroke(egui::Stroke::new(1.0, self.palette.line))
                         .corner_radius(12)
                         .inner_margin(egui::Margin::same(22))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
 
-                            label_small(ui, "ACCOUNT");
+                            label_small(ui, &self.palette, "ACCOUNT");
                             ui.label(
                                 RichText::new(
                                     "Without an account this device is the identity. With one, \
                                      the key is in the vault and follows you.",
                                 )
                                 .small()
-                                .color(MUTED),
+                                .color(self.palette.muted),
                             );
                             ui.add_space(6.0);
 
@@ -1110,7 +1146,7 @@ impl HiveApp {
 
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                if primary(ui, "Sign in").clicked() {
+                                if primary(ui, &self.palette, "Sign in").clicked() {
                                     self.sign_in();
                                 }
                                 if ui.button("Create account").clicked() {
@@ -1123,7 +1159,7 @@ impl HiveApp {
                                 ui.label(
                                     RichText::new(format!("signed in as {name}"))
                                         .small()
-                                        .color(GOOD),
+                                        .color(self.palette.good),
                                 );
                             }
                         });
@@ -1131,8 +1167,8 @@ impl HiveApp {
                     if let Some(code) = self.recovery_code.clone() {
                         ui.add_space(14.0);
                         egui::Frame::NONE
-                            .fill(BG_3)
-                            .stroke(egui::Stroke::new(1.0, ACCENT))
+                            .fill(self.palette.bg3)
+                            .stroke(egui::Stroke::new(1.0, self.palette.accent))
                             .corner_radius(10)
                             .inner_margin(egui::Margin::same(16))
                             .show(ui, |ui| {
@@ -1140,7 +1176,7 @@ impl HiveApp {
                                 ui.label(
                                     RichText::new("write down your recovery code")
                                         .small()
-                                        .color(ACCENT),
+                                        .color(self.palette.accent),
                                 );
                                 ui.label(RichText::new(&code).size(20.0).strong());
                                 ui.label(
@@ -1149,32 +1185,38 @@ impl HiveApp {
                                          the password is lost.",
                                     )
                                     .small()
-                                    .color(MUTED),
+                                    .color(self.palette.muted),
                                 );
                             });
                     }
 
                     if let Some(e) = self.error.clone() {
                         ui.add_space(10.0);
-                        ui.label(RichText::new(e).color(DANGER));
+                        ui.label(RichText::new(e).color(self.palette.danger));
                     }
 
                     ui.add_space(14.0);
                     ui.label(
                         RichText::new(format!("this device signs as {}", self.identity.uid()))
                             .small()
-                            .color(MUTED),
+                            .color(self.palette.muted),
                     );
                 });
             });
     }
 
     fn server_ui(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top").frame(egui::Frame::NONE.fill(BG_2)).show(ui, |ui| {
+        // Responsive enough to matter: below this width the channel list would
+        // squeeze the chat, so it folds behind a button instead.
+        let narrow = ui.available_width() < 780.0;
+
+        egui::Panel::top("top").frame(egui::Frame::NONE.fill(self.palette.bg2)).show(ui, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Hive").size(18.0).strong().color(ACCENT));
-                ui.label(RichText::new("rust client").small().color(MUTED));
+                if narrow && ui.button("☰").on_hover_text("channels").clicked() {
+                    self.side_open = !self.side_open;
+                }
+                ui.label(RichText::new("Hive Lite").size(18.0).strong().color(self.palette.accent));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Refresh").clicked() {
@@ -1191,14 +1233,16 @@ impl HiveApp {
             ui.add_space(6.0);
         });
 
-        egui::Panel::left("side")
-            .resizable(true)
-            .default_size(260.0)
-            .frame(egui::Frame::NONE.fill(BG_2))
-            .show(ui, |ui| {
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(
+        let show_side = !narrow || self.side_open;
+        if show_side {
+            egui::Panel::left("side")
+                .resizable(!narrow)
+                .default_size(260.0)
+                .frame(egui::Frame::NONE.fill(self.palette.bg2))
+                .show(ui, |ui| {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
                         RichText::new(self.server_name.clone().unwrap_or_else(|| "(unnamed)".into()))
                             .strong()
                             .size(16.0),
@@ -1210,7 +1254,7 @@ impl HiveApp {
                         RichText::new(short(state.secret.id(), 18))
                             .small()
                             .monospace()
-                            .color(MUTED),
+                            .color(self.palette.muted),
                     );
 
                     if state.is_protected() {
@@ -1220,9 +1264,9 @@ impl HiveApp {
                             format!("locked · key version {}", state.epoch())
                         };
                         ui.label(RichText::new(text).small().color(if state.unlocked() {
-                            MUTED
+                            self.palette.muted
                         } else {
-                            DANGER
+                            self.palette.danger
                         }));
                     }
                 }
@@ -1238,7 +1282,7 @@ impl HiveApp {
                 ui.add_space(14.0);
                 ui.separator();
                 ui.add_space(10.0);
-                label_small(ui, "CHANNELS");
+                label_small(ui, &self.palette, "CHANNELS");
 
                 let mut pick = None;
                 for channel in &self.channels {
@@ -1249,13 +1293,13 @@ impl HiveApp {
                         .unwrap_or(false);
 
                     let text = RichText::new(format!("# {}", channel.name)).color(if selected {
-                        ON_ACCENT
+                        self.palette.on_accent
                     } else {
-                        TEXT
+                        self.palette.text
                     });
 
                     let button = egui::Button::new(text)
-                        .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+                        .fill(if selected { self.palette.accent } else { Color32::TRANSPARENT })
                         .min_size(egui::vec2(ui.available_width(), 26.0));
 
                     if ui.add(button).clicked() {
@@ -1270,13 +1314,14 @@ impl HiveApp {
                     ui.label(
                         RichText::new("no channels yet — add one in Settings")
                             .small()
-                            .color(MUTED),
+                            .color(self.palette.muted),
                     );
                 }
-            });
+                });
+        }
 
         egui::Panel::bottom("statusbar")
-            .frame(egui::Frame::NONE.fill(BG_2))
+            .frame(egui::Frame::NONE.fill(self.palette.bg2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let text = self
@@ -1284,21 +1329,21 @@ impl HiveApp {
                         .clone()
                         .or_else(|| self.status.clone())
                         .unwrap_or_else(|| "ready".into());
-                    let color = if self.error.is_some() { DANGER } else { MUTED };
+                    let color = if self.error.is_some() { self.palette.danger } else { self.palette.muted };
                     ui.label(RichText::new(text).small().color(color));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("you {}", short(&self.identity.uid(), 8)))
                                 .small()
-                                .color(MUTED),
+                                .color(self.palette.muted),
                         );
                     });
                 });
             });
 
         egui::Panel::bottom("composer")
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(self.palette.bg))
             .show(ui, |ui| {
                 ui.add_space(8.0);
 
@@ -1307,7 +1352,7 @@ impl HiveApp {
                         ui.label(
                             RichText::new(format!("↩ replying to #{id}  {preview}"))
                                 .small()
-                                .color(MUTED),
+                                .color(self.palette.muted),
                         );
                         if ui.small_button("cancel").clicked() {
                             self.reply_to = None;
@@ -1317,7 +1362,7 @@ impl HiveApp {
 
                 if let Some((id, _)) = self.editing.clone() {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("✏ editing #{id}")).small().color(ACCENT));
+                        ui.label(RichText::new(format!("✏ editing #{id}")).small().color(self.palette.accent));
                         if ui.small_button("cancel").clicked() {
                             self.editing = None;
                             self.draft.clear();
@@ -1353,7 +1398,7 @@ impl HiveApp {
                         let entered = response.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                        if (primary(ui, "Send").clicked() || entered)
+                        if (primary(ui, &self.palette, "Send").clicked() || entered)
                             && !self.draft.trim().is_empty()
                         {
                             self.send();
@@ -1365,7 +1410,7 @@ impl HiveApp {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(self.palette.bg))
             .show(ui, |ui| {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1377,7 +1422,7 @@ impl HiveApp {
                     ui.label(
                         RichText::new(format!("{} messages", self.messages.len()))
                             .small()
-                            .color(MUTED),
+                            .color(self.palette.muted),
                     );
                 });
                 ui.add_space(6.0);
@@ -1397,13 +1442,13 @@ impl HiveApp {
                                 ui.label(
                                     RichText::new(format!("↩ replying to #{target}"))
                                         .small()
-                                        .color(MUTED),
+                                        .color(self.palette.muted),
                                 );
                             }
 
-                            ui.horizontal(|ui| {
+                            let row = ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(&m.when).small().monospace().color(MUTED),
+                                    RichText::new(&m.when).small().monospace().color(self.palette.muted),
                                 )
                                 .on_hover_text(format!("row #{}", m.id));
 
@@ -1416,19 +1461,16 @@ impl HiveApp {
                                     RichText::new(who)
                                         .small()
                                         .monospace()
-                                        .color(if mine { ACCENT } else { LINK }),
+                                        .color(if mine { self.palette.accent } else { self.palette.link }),
                                 );
 
                                 if m.edited {
-                                    ui.label(RichText::new("(edited)").small().color(MUTED));
+                                    ui.label(RichText::new("(edited)").small().color(self.palette.muted));
                                 }
-                            });
 
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(&m.text)
-                                        .color(if m.trusted { TEXT } else { DANGER }),
+                                        .color(if m.trusted { self.palette.text } else { self.palette.danger }),
                                 );
                             });
 
@@ -1436,9 +1478,9 @@ impl HiveApp {
                                 ui.label(
                                     RichText::new(format!("⚠ {}", m.why))
                                         .small()
-                                        .color(DANGER),
+                                        .color(self.palette.danger),
                                 );
-                            } else {
+                            } else if !m.reactions.is_empty() || row.response.hovered() {
                                 ui.horizontal(|ui| {
                                     // Existing reactions, clickable to toggle.
                                     for (emoji, count) in m.reactions.clone() {
@@ -1446,12 +1488,12 @@ impl HiveApp {
                                         let label = format!("{emoji} {count}");
                                         let button = egui::Button::new(
                                             RichText::new(label).small().color(if is_mine {
-                                                ON_ACCENT
+                                                self.palette.on_accent
                                             } else {
-                                                MUTED
+                                                self.palette.muted
                                             }),
                                         )
-                                        .fill(if is_mine { ACCENT } else { BG_3 });
+                                        .fill(if is_mine { self.palette.accent } else { self.palette.bg3 });
 
                                         if ui.add(button).clicked() {
                                             actions.push(UiAction::React(
@@ -1467,7 +1509,7 @@ impl HiveApp {
                                         [("👍", "👍"), ("❤️", "❤"), ("😂", "😂")]
                                     {
                                         let button = egui::Button::new(
-                                            RichText::new(glyph).small().color(MUTED),
+                                            RichText::new(glyph).small().color(self.palette.muted),
                                         )
                                         .fill(Color32::TRANSPARENT);
 
@@ -1503,7 +1545,7 @@ impl HiveApp {
                             ui.add_space(20.0);
                             ui.label(
                                 RichText::new("Nothing here yet. Say something.")
-                                    .color(MUTED),
+                                    .color(self.palette.muted),
                             );
                         }
                     });
@@ -1543,7 +1585,7 @@ impl HiveApp {
             .resizable(false)
             .default_width(440.0)
             .show(&ctx, |ui| {
-                label_small(ui, "SERVER NAME");
+                label_small(ui, &self.palette, "SERVER NAME");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.rename_input)
                         .hint_text("server name")
@@ -1554,7 +1596,7 @@ impl HiveApp {
                 }
 
                 ui.add_space(18.0);
-                label_small(ui, "NEW CHANNEL");
+                label_small(ui, &self.palette, "NEW CHANNEL");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_channel_input)
                         .hint_text("channel name")
@@ -1565,7 +1607,7 @@ impl HiveApp {
                 }
 
                 ui.add_space(18.0);
-                label_small(ui, "INVITE");
+                label_small(ui, &self.palette, "INVITE");
                 if let Some(invite) = self.invite.clone() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("#{invite}")).monospace().small());
@@ -1578,19 +1620,47 @@ impl HiveApp {
                             "Anyone with this can read and post. Send it privately.",
                         )
                         .small()
-                        .color(MUTED),
+                        .color(self.palette.muted),
                     );
                 }
 
+                ui.add_space(18.0);
+                label_small(ui, &self.palette, "THEME");
+                ui.horizontal_wrapped(|ui| {
+                    for (name, palette) in Palette::all() {
+                        let selected = self.theme_name == name;
+                        let text = RichText::new(name).color(if selected {
+                            palette.on_accent
+                        } else {
+                            palette.text
+                        });
+
+                        let button = egui::Button::new(text)
+                            .fill(if selected { palette.accent } else { palette.bg3 });
+
+                        if ui.add(button).clicked() {
+                            self.palette = palette;
+                            self.theme_name = name.to_string();
+                            theme::apply(&ctx, &palette);
+                            save_theme_name(name);
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new("Colours only: no layout or effects change.")
+                        .small()
+                        .color(self.palette.muted),
+                );
+
                 ui.add_space(14.0);
-                label_small(ui, "CHANNELS");
+                label_small(ui, &self.palette, "CHANNELS");
                 for channel in &self.channels {
-                    ui.label(RichText::new(format!("# {}  ·  {}", channel.name, short(&channel.room, 10))).small().color(MUTED));
+                    ui.label(RichText::new(format!("# {}  ·  {}", channel.name, short(&channel.room, 10))).small().color(self.palette.muted));
                 }
 
                 if let Some(e) = self.error.clone() {
                     ui.add_space(10.0);
-                    ui.label(RichText::new(e).color(DANGER));
+                    ui.label(RichText::new(e).color(self.palette.danger));
                 }
             });
 

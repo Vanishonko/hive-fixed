@@ -80,17 +80,63 @@ pub async fn set_data(rest: &Rest, token: &str, key: &str, value: &Value) -> Res
 }
 
 /// Seal this device's identity with a vault key.
+///
+/// The blob is written in the **reference client's** shape, not our own, so an
+/// account created here still opens in the web app:
+///
+/// ```json
+/// { "v":1,
+///   "priv": <ECDSA private JWK>, "pub": <ECDSA public JWK>,
+///   "epriv": <ECDH private JWK>, "epub": <ECDH public JWK> }
+/// ```
+///
+/// Earlier versions of this client wrote `{priv: "<scalar>", ecdh: "<scalar>"}`,
+/// which the web app could not read; [`open_identity`] still accepts that shape so
+/// nothing that was already stored is lost.
 pub fn seal_identity(vault_key: &[u8; 32], identity: &Identity) -> Result<SealedBlob> {
+    let signing_public = identity.public_bytes();
+    let ecdh_public = identity.ecdh_public_bytes();
+
     let value = json!({
-        "priv": identity.private_b64(),
-        "ecdh": identity.ecdh_private_b64(),
-        "pub": identity.public_b64(),
+        "v": 1,
+        "priv": jwk(Some(&identity.private_b64()), &signing_public),
+        "pub": jwk(None, &signing_public),
+        "epriv": jwk(Some(&identity.ecdh_private_b64()), &ecdh_public),
+        "epub": jwk(None, &ecdh_public),
     });
 
     account::seal_blob(vault_key, IDENTITY_AAD, &value)
 }
 
+/// A P-256 JWK from a private scalar (optional) and an uncompressed public point.
+fn jwk(private_b64: Option<&str>, public_uncompressed: &[u8]) -> Value {
+    debug_assert_eq!(public_uncompressed.len(), 65);
+    let x = crate::crypto::b64u(&public_uncompressed[1..33]);
+    let y = crate::crypto::b64u(&public_uncompressed[33..65]);
+
+    let mut value = json!({ "kty": "EC", "crv": "P-256", "x": x, "y": y });
+    if let Some(d) = private_b64 {
+        value["d"] = json!(d);
+    }
+    value
+}
+
+/// Read a private scalar from either a JWK object or a bare base64url string.
+fn scalar_of(value: Option<&Value>) -> Option<Vec<u8>> {
+    match value? {
+        Value::Object(map) => {
+            let d = map.get("d")?.as_str()?;
+            unb64u(d).ok()
+        }
+        Value::String(s) => unb64u(s).ok(),
+        _ => None,
+    }
+}
+
 /// Restore an identity from a sealed blob.
+///
+/// Accepts both the reference shape (`priv`/`epriv` as JWKs) and this client's
+/// earlier shape (`priv`/`ecdh` as scalars).
 pub fn open_identity(vault_key: &[u8; 32], blob: &SealedBlob) -> Result<Identity> {
     if !account::blob_matches_vault(vault_key, blob) {
         return Err(Error::Crypto(
@@ -100,16 +146,25 @@ pub fn open_identity(vault_key: &[u8; 32], blob: &SealedBlob) -> Result<Identity
 
     let value = account::unseal_blob(vault_key, IDENTITY_AAD, blob)?;
 
-    let signing = value
-        .get("priv")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Crypto("identity blob has no private key".into()))?;
-    let ecdh = value
-        .get("ecdh")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Crypto("identity blob has no ECDH key".into()))?;
+    let signing = scalar_of(value.get("priv")).ok_or_else(|| {
+        Error::Crypto(
+            "the account's identity blob has no signing key, or it is in a format this client \
+             does not know"
+                .into(),
+        )
+    })?;
 
-    Identity::from_parts(&unb64u(signing)?, &unb64u(ecdh)?)
+    let ecdh = scalar_of(value.get("epriv"))
+        .or_else(|| scalar_of(value.get("ecdh")))
+        .ok_or_else(|| {
+            Error::Crypto(
+                "the account's identity blob has no ECDH key, so this device could not unwrap \
+                 server keys wrapped to it"
+                    .into(),
+            )
+        })?;
+
+    Identity::from_parts(&signing, &ecdh)
 }
 
 /// Store an identity under the account's `identity` key.
@@ -158,6 +213,80 @@ mod tests {
             "the ECDH key must come back too, or wrapped server keys are lost"
         );
         assert_eq!(blob.vid, account::vault_id(&vault));
+    }
+
+    #[test]
+    fn the_blob_is_in_the_reference_jwk_shape() {
+        let vault = account::new_vault_key();
+        let id = Identity::generate();
+        let blob = seal_identity(&vault, &id).unwrap();
+
+        let value = account::unseal_blob(&vault, IDENTITY_AAD, &blob).unwrap();
+
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["priv"]["kty"], "EC");
+        assert_eq!(value["priv"]["crv"], "P-256");
+        assert!(value["priv"]["d"].is_string(), "private JWK carries d");
+        assert!(value["epriv"]["d"].is_string(), "ECDH private JWK carries d");
+        assert!(value["epub"]["d"].is_null(), "public JWK carries no d");
+    }
+
+    #[test]
+    fn a_blob_from_the_web_app_opens() {
+        // The reference client writes JWKs; this is the shape that broke sign-in
+        // for accounts created in the browser.
+        let vault = account::new_vault_key();
+        let id = Identity::generate();
+
+        let signing_public = id.public_bytes();
+        let ecdh_public = id.ecdh_public_bytes();
+
+        let value = json!({
+            "v": 1,
+            "priv": jwk(Some(&id.private_b64()), &signing_public),
+            "pub": jwk(None, &signing_public),
+            "epriv": jwk(Some(&id.ecdh_private_b64()), &ecdh_public),
+            "epub": jwk(None, &ecdh_public),
+        });
+
+        let blob = account::seal_blob(&vault, IDENTITY_AAD, &value).unwrap();
+        let back = open_identity(&vault, &blob).unwrap();
+
+        assert_eq!(back.uid(), id.uid());
+        assert_eq!(back.ecdh_public_bytes(), id.ecdh_public_bytes());
+    }
+
+    #[test]
+    fn the_older_scalar_shape_still_opens() {
+        let vault = account::new_vault_key();
+        let id = Identity::generate();
+
+        let value = json!({
+            "priv": id.private_b64(),
+            "ecdh": id.ecdh_private_b64(),
+            "pub": id.public_b64(),
+        });
+
+        let blob = account::seal_blob(&vault, IDENTITY_AAD, &value).unwrap();
+        let back = open_identity(&vault, &blob).unwrap();
+
+        assert_eq!(back.uid(), id.uid());
+        assert_eq!(back.ecdh_public_bytes(), id.ecdh_public_bytes());
+    }
+
+    #[test]
+    fn a_blob_without_an_ecdh_key_says_so() {
+        let vault = account::new_vault_key();
+        let value = json!({ "priv": Identity::generate().private_b64() });
+        let blob = account::seal_blob(&vault, IDENTITY_AAD, &value).unwrap();
+
+        // `unwrap_err` would need `Identity: Debug`, and deriving Debug on a type
+        // holding private keys is how secrets end up in logs.
+        let err = match open_identity(&vault, &blob) {
+            Ok(_) => panic!("an identity without an ECDH key must not open"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("ECDH"), "message was {err}");
     }
 
     #[test]
