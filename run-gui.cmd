@@ -2,7 +2,6 @@
 setlocal
 
 rem Double-click this to open the Rust client.
-rem It sets the two backend values the client needs and starts the window.
 
 set HIVE_SUPABASE_URL=https://kkdoytehcvnjefuibvdj.supabase.co
 set HIVE_SUPABASE_KEY=sb_publishable_zKwERBdWl9svJE8craZRmQ_NaR1JXI_
@@ -23,15 +22,19 @@ if not exist "%EXE%" (
 echo.
 echo   Opening Hive.
 echo.
-echo   In the SECRET box on the left, paste this test server:
+echo   Two things to try:
 echo.
-echo     hr9jd5lEMshc8yyCMPBwfqW-9WIiaLtlmYdfKr_D7pE
+echo   1) CREATE A SERVER  - type a name, press Create. It makes a new
+echo      server and a #general channel, and shows the invite secret.
 echo.
-echo   It should show "Rust test server", a # general channel,
-echo   and one verified message.
+echo   2) OPEN THIS TEST SERVER - paste this into the invite box:
+echo.
+echo        adLMcQ8bIts1AGs9J-DDI_usghfCrNHYS5aNlnT2IKU
+echo.
+echo      It should show "Rust test server" with one verified message.
+echo.
+echo   Settings (top right) renames the server and adds channels.
 echo.
 
-rem Redirect the child's std handles to nul: otherwise a shell that runs this
-rem script waits on its pipe until the window closes.
 start "" "%EXE%" >nul 2>nul <nul
 exit /b 0

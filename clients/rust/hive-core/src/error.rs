@@ -25,6 +25,12 @@ pub enum Error {
     #[error("crypto: {0}")]
     Crypto(String),
 
+    /// Valid input that this client cannot handle yet. Distinct from `Crypto`
+    /// because the message is meant to be shown to a person verbatim: it describes
+    /// what the thing is and what is missing, not that something went wrong.
+    #[error("{0}")]
+    Unsupported(String),
+
     #[error("not implemented yet: {0}")]
     Unimplemented(&'static str),
 }

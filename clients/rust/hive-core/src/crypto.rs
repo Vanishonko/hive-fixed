@@ -150,6 +150,45 @@ impl ServerSecret {
         Self::from_slice(&raw)
     }
 
+    /// Parse anything a person is likely to paste: a full invite link, a `#secret`,
+    /// or a bare secret.
+    ///
+    /// Anything after the last `#` is the secret, because a fragment is never sent
+    /// to a server and therefore is the only part that can hold it. A protected
+    /// server's invite (`i.` prefix) is recognised and refused with a clear reason
+    /// instead of being turned into garbage keys.
+    pub fn from_link(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Config("paste an invite link or a secret".into()));
+        }
+
+        let fragment = trimmed.rsplit('#').next().unwrap_or(trimmed).trim();
+
+        if fragment.is_empty() {
+            return Err(Error::Config(
+                "that link has nothing after the #, so there is no key in it".into(),
+            ));
+        }
+
+        if let Some(rest) = fragment.strip_prefix("i.") {
+            return Err(Error::Unsupported(format!(
+                "that is a protected-server invite ({} characters). This client only opens \
+                 servers that are not registered in hive_servers yet; protected servers need \
+                 the key ring and write token, which are not built.",
+                rest.len()
+            )));
+        }
+
+        if fragment.starts_with("http://") || fragment.starts_with("https://") {
+            return Err(Error::Config(
+                "that looks like a link without a #secret on the end".into(),
+            ));
+        }
+
+        Self::from_fragment(fragment)
+    }
+
     /// Room id for one channel.
     ///
     /// Channel ids are not secret inside a server (they appear in the settings
@@ -301,8 +340,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secret_length_is_enforced() {
-        assert!(ServerSecret::from_slice(&[0u8; 16]).is_err());
+    fn secret_length_is_enforced() {        assert!(ServerSecret::from_slice(&[0u8; 16]).is_err());
         assert!(ServerSecret::from_slice(&[0u8; 32]).is_ok());
     }
 
@@ -342,13 +380,56 @@ mod tests {
     }
 
     #[test]
-    fn zipped_round_trips_with_marker() {
-        let key = [3u8; 32];
+    fn zipped_round_trips_with_marker() {        let key = [3u8; 32];
         let body = vec![b'a'; 5000];
         let s = seal(&key, "hive/zip", &body, true).unwrap();
         let pt = unseal(&key, "hive/zip", &s.iv, &s.ct).unwrap();
         assert_eq!(pt, body);
         // The compressed form must actually be smaller for repetitive input.
         assert!(s.ct.len() < 1000, "ct was {} chars", s.ct.len());
+    }
+
+    #[test]
+    fn parses_anything_a_person_pastes() {
+        let server = ServerSecret::from_slice(&[7u8; 32]).unwrap();
+        let fragment = server.fragment();
+
+        let forms = [
+            fragment.clone(),
+            format!("#{fragment}"),
+            format!("https://hive.example/#{fragment}"),
+            format!("  {fragment}  "),
+        ];
+
+        for input in forms {
+            let parsed = ServerSecret::from_link(&input)
+                .unwrap_or_else(|e| panic!("failed to parse {input:?}: {e}"));
+            assert_eq!(parsed.id(), server.id(), "input was {input:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_protected_invite_with_a_reason() {
+        // `i.` invites are protected-server lobbies. Deriving keys from one would
+        // silently produce a server that never opens, so refuse it by name.
+        // `unwrap_err` would need `ServerSecret: Debug`, and deriving Debug on a
+        // type that holds a key is how secrets end up in logs.
+        let err = match ServerSecret::from_link("https://hive.example/#i.abcdefghij") {
+            Ok(_) => panic!("an i. invite must not parse"),
+            Err(e) => e,
+        };
+        match err {
+            Error::Unsupported(msg) => {
+                assert!(msg.contains("protected"), "message was {msg}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refuses_an_empty_or_keyless_link() {
+        assert!(ServerSecret::from_link("").is_err());
+        assert!(ServerSecret::from_link("https://hive.example/#").is_err());
+        assert!(ServerSecret::from_link("https://hive.example").is_err());
     }
 }

@@ -66,6 +66,19 @@ pub fn server_name_event(
     new_event(server, identity, server.meta_room(), obj, ts_ms, false)
 }
 
+/// `{k:"rename-server", name}` — renames an existing server.
+pub fn rename_server_event(
+    server: &ServerSecret,
+    identity: &Identity,
+    name: &str,
+    ts_ms: i64,
+) -> Result<crate::event::SealedEvent> {
+    let mut obj = Map::new();
+    obj.insert("k".into(), json!("rename-server"));
+    obj.insert("name".into(), json!(name));
+    new_event(server, identity, server.meta_room(), obj, ts_ms, false)
+}
+
 /// `{k:"channel", id, name}` — declares that a channel exists.
 pub fn channel_event(
     server: &ServerSecret,
