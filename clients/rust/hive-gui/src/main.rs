@@ -28,6 +28,55 @@ use hive_core::settings::{
 
 use theme::Palette;
 
+/// Paint the Windows title bar to match the app instead of leaving a white strip
+/// above a dark window.
+///
+/// The caption is composited by DWM, so egui's palette cannot reach it; these are
+/// documented DWM attributes (dark mode 20, caption colour 35, text colour 36).
+/// Failures are ignored: a default title bar is not a reason to refuse to start.
+#[cfg(target_os = "windows")]
+fn match_title_bar(cc: &eframe::CreationContext<'_>, palette: &Palette) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            attribute: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+
+    // COLORREF is 0x00BBGGRR.
+    let color_ref = |c: egui::Color32| -> u32 {
+        u32::from(c.b()) << 16 | u32::from(c.g()) << 8 | u32::from(c.r())
+    };
+
+    let dark: i32 = 1;
+    let caption = color_ref(palette.bg2);
+    let text = color_ref(palette.text);
+    let border = color_ref(palette.line);
+
+    unsafe {
+        DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, 35, (&caption as *const u32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, 36, (&text as *const u32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn match_title_bar(_cc: &eframe::CreationContext<'_>, _palette: &Palette) {}
+
 fn main() -> eframe::Result<()> {
     // Headless proof that this binary can read a server, for machines with no
     // interactive desktop.
@@ -43,20 +92,35 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 720.0])
+            .with_inner_size([1080.0, 740.0])
             .with_min_inner_size([620.0, 460.0])
             .with_title("Hive Lite"),
         ..Default::default()
     };
 
+    // `--open <secret>` (or HIVE_SECRET) opens a server straight away.
+    let args: Vec<String> = std::env::args().collect();
+    let autostart = args
+        .iter()
+        .position(|a| a == "--open")
+        .and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| std::env::var("HIVE_SECRET").ok())
+        .filter(|s| !s.trim().is_empty());
+
     eframe::run_native(
         "Hive Lite",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let theme_name = load_theme_name();
             let palette = Palette::by_name(&theme_name);
             theme::apply(&cc.egui_ctx, &palette);
-            Ok(Box::new(HiveApp::new(cc, palette, theme_name)))
+            match_title_bar(cc, &palette);
+            Ok(Box::new(HiveApp::new(
+                cc,
+                palette,
+                theme_name,
+                autostart.clone(),
+            )))
         }),
     )
 }
@@ -128,10 +192,12 @@ enum Msg {
         name: Option<String>,
         channels: Vec<Channel>,
         messages: Vec<Shown>,
+        log: hive_core::actions::ChannelLog,
         keyed: bool,
     },
     Rows {
         rows: Vec<Shown>,
+        log: hive_core::actions::ChannelLog,
         keyed: bool,
     },
     Posted,
@@ -194,6 +260,8 @@ struct HiveApp {
     /// only possible when this device holds that key.
     current_keyed: bool,
     messages: Vec<Shown>,
+    /// The folded log behind `messages`, kept so live rows can be applied in place.
+    log: hive_core::actions::ChannelLog,
     invite: Option<String>,
 
     /// Live row feed for the open server, if connected.
@@ -208,6 +276,8 @@ struct HiveApp {
     /// The colours currently in use, and the name to persist.
     palette: Palette,
     theme_name: String,
+    /// A server to open on the first frame (`--open <secret>` or `HIVE_SECRET`).
+    autostart: Option<String>,
     /// Whether we have tried to resume a saved session this run.
     resume_attempted: bool,
 
@@ -227,7 +297,12 @@ struct HiveApp {
 }
 
 impl HiveApp {
-    fn new(cc: &eframe::CreationContext<'_>, palette: Palette, theme_name: String) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        palette: Palette,
+        theme_name: String,
+        autostart: Option<String>,
+    ) -> Self {
         let config = SupabaseConfig::from_env().expect(
             "set HIVE_SUPABASE_URL and HIVE_SUPABASE_KEY before launching the client",
         );
@@ -261,6 +336,7 @@ impl HiveApp {
             current: None,
             current_keyed: false,
             messages: Vec::new(),
+            log: hive_core::actions::ChannelLog::new(),
             invite: None,
             realtime: None,
             live_dirty: false,
@@ -269,6 +345,7 @@ impl HiveApp {
             palette,
             theme_name,
             resume_attempted: false,
+            autostart,
             settings_open: false,
             rename_input: String::new(),
             new_channel_input: String::new(),
@@ -785,27 +862,29 @@ impl HiveApp {
                 })?;
                 let name = read_server_name(&state, &meta);
 
-                let messages = match channels.first() {
+                let (messages, log) = match channels.first() {
                     Some(c) => {
                         let rows = rest.recent(&c.room, 60).await?;
                         keyed = hive_core::session::channel_is_keyed(&rows);
                         let mut rows = rows;
                         rows.reverse(); // fold in row order
-                        fold(&rows, &state, c, &identity.uid())
+                        let (shown, log) = fold(&rows, &state, c, &identity.uid());
+                        (shown, log)
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), hive_core::actions::ChannelLog::new()),
                 };
 
-                Ok::<_, hive_core::Error>((state, name, channels, messages, keyed))
+                Ok::<_, hive_core::Error>((state, name, channels, messages, log, keyed))
             }
             .await;
 
             let msg = match result {
-                Ok((state, name, channels, messages, keyed)) => Msg::Loaded {
+                Ok((state, name, channels, messages, log, keyed)) => Msg::Loaded {
                     state,
                     name,
                     channels,
                     messages,
+                    log,
                     keyed,
                 },
                 Err(e) => Msg::Failed(e.to_string()),
@@ -834,12 +913,13 @@ impl HiveApp {
                 let keyed = hive_core::session::channel_is_keyed(&rows);
                 let mut rows = rows;
                 rows.reverse(); // fold in row order
-                Ok::<_, hive_core::Error>((fold(&rows, &state, &channel, &identity.uid()), keyed))
+                let (shown, log) = fold(&rows, &state, &channel, &identity.uid());
+                Ok::<_, hive_core::Error>((shown, log, keyed))
             }
             .await;
 
             let msg = match result {
-                Ok((rows, keyed)) => Msg::Rows { rows, keyed },
+                Ok((rows, log, keyed)) => Msg::Rows { rows, log, keyed },
                 Err(e) => Msg::Failed(e.to_string()),
             };
             let _ = tx.send(msg);
@@ -1031,11 +1111,17 @@ fn read_server_name(state: &ServerState, rows: &[Row]) -> Option<String> {
     name
 }
 
-/// Fold a channel's rows into display messages.
+/// Fold a channel's rows into display messages, keeping the log so live rows can be
+/// applied to it instead of refetching the channel.
 ///
 /// Rows that fail to open or verify are kept and shown with the reason: a client
 /// that silently drops bad rows is how tampering goes unnoticed.
-fn fold(rows: &[Row], state: &ServerState, channel: &Channel, me: &str) -> Vec<Shown> {
+fn fold(
+    rows: &[Row],
+    state: &ServerState,
+    channel: &Channel,
+    me: &str,
+) -> (Vec<Shown>, hive_core::actions::ChannelLog) {
     use hive_core::actions::ChannelLog;
 
     let mut log = ChannelLog::new();
@@ -1061,7 +1147,12 @@ fn fold(rows: &[Row], state: &ServerState, channel: &Channel, me: &str) -> Vec<S
     let mut out: Vec<Shown> = log.messages().iter().map(|m| Shown::from_message(m, me)).collect();
     out.extend(bad);
     out.sort_by_key(|m| m.id);
-    out
+    (out, log)
+}
+
+/// Display messages from a folded log, without any untrusted leftovers.
+fn shown_from_log(log: &hive_core::actions::ChannelLog, me: &str) -> Vec<Shown> {
+    log.messages().iter().map(|m| Shown::from_message(m, me)).collect()
 }
 
 fn untrusted(row: &Row, why: String) -> Shown {
@@ -1267,6 +1358,87 @@ fn message_body(ui: &mut egui::Ui, palette: &Palette, blocks: &[hive_core::forma
     }
 }
 
+/// First letters of a server or account name, for the rail bubbles.
+fn initials(name: &str) -> String {
+    let mut out = String::new();
+
+    for word in name.split_whitespace().take(2) {
+        if let Some(c) = word.chars().next() {
+            out.extend(c.to_uppercase());
+        }
+    }
+
+    if out.is_empty() {
+        "#".to_string()
+    } else {
+        out
+    }
+}
+
+/// A small frameless icon button for row actions. 20 by 20 keeps the row quiet;
+/// the tooltip carries the label, so nothing is icon-only without a name.
+fn icon_button(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    glyph: &str,
+    tooltip: &str,
+) -> egui::Response {
+    // Scoped padding: the app-wide button padding (14, 7) is right for buttons but
+    // turns these 13 px glyphs into chunky blocks.
+    let mut response = None;
+
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+        response = Some(
+            ui.add(
+                egui::Button::new(RichText::new(glyph).size(13.0).color(palette.muted))
+                    .frame(false)
+                    .min_size(egui::vec2(18.0, 18.0)),
+            )
+            .on_hover_text(tooltip),
+        );
+    });
+
+    response.expect("icon button always builds")
+}
+
+/// A reaction pill: accented when this device reacted.
+fn reaction_chip(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    emoji: &str,
+    count: usize,
+    mine: bool,
+) -> egui::Response {
+    let fill = if mine {
+        palette.accent.gamma_multiply(0.16)
+    } else {
+        palette.bg3
+    };
+
+    let text = format!("{emoji} {count}");
+    let mut response = None;
+
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(7.0, 1.0);
+
+        response = Some(
+            ui.add(
+                egui::Button::new(
+                    RichText::new(text)
+                        .size(11.0)
+                        .color(if mine { palette.accent } else { palette.muted }),
+                )
+                .fill(fill)
+                .min_size(egui::vec2(0.0, 17.0)),
+            )
+            .on_hover_text(if mine { "click to remove" } else { "react" }),
+        );
+    });
+
+    response.expect("reaction chip always builds")
+}
+
 /// The app's primary button: accent fill, contrasting label.
 fn primary(ui: &mut egui::Ui, palette: &Palette, label: &str) -> egui::Response {
     ui.add(
@@ -1296,6 +1468,7 @@ impl eframe::App for HiveApp {
                     name,
                     channels,
                     messages,
+                    log,
                     keyed,
                 } => {
                     let server_ids = vec![
@@ -1310,6 +1483,7 @@ impl eframe::App for HiveApp {
                     self.current = channels.first().cloned();
                     self.channels = channels;
                     self.messages = messages;
+                    self.log = log;
                     self.current_keyed = keyed;
                     self.status = Some("connected".into());
                     self.error = None;
@@ -1380,8 +1554,9 @@ impl eframe::App for HiveApp {
                     self.status = Some("joined".into());
                     self.load_server();
                 }
-                Msg::Rows { rows, keyed } => {
+                Msg::Rows { rows, log, keyed } => {
                     self.current_keyed = keyed;
+                    self.log = log;
                     let bad = rows.iter().filter(|m| !m.trusted).count();
                     self.status = Some(format!(
                         "{} message(s){}",
@@ -1413,6 +1588,12 @@ impl eframe::App for HiveApp {
         if !self.resume_attempted {
             self.resume_attempted = true;
 
+            // `--open <secret>` or HIVE_SECRET: go straight into a server.
+            if let Some(secret) = self.autostart.take() {
+                self.join_input = secret;
+                self.open_link();
+            }
+
             if let Some(token) = identity_store::load_session() {
                 let config = self.config.clone();
                 let tx = self.tx.clone();
@@ -1433,20 +1614,17 @@ impl eframe::App for HiveApp {
             }
         }
 
-        // Live rows: a row for the open channel means the log has changed, so
-        // refetch it (an edit or a reaction needs the whole fold, not one new item).
+        // Live rows: apply them to the folded log in place. Refetching the whole
+        // channel would work, but it scrolls, flickers and costs a round trip for
+        // every reply — a live row should just appear.
         if let Some(subscription) = self.realtime.as_mut() {
+            // Collect first: applying a row needs `&mut self`, which the borrow of
+            // the subscription would otherwise forbid.
+            let mut incoming: Vec<Row> = Vec::new();
+
             while let Ok(event) = subscription.events.try_recv() {
                 match event {
-                    hive_core::realtime::RealtimeEvent::Row(row) => {
-                        if self
-                            .current
-                            .as_ref()
-                            .is_some_and(|channel| channel.room == row.room)
-                        {
-                            self.live_dirty = true;
-                        }
-                    }
+                    hive_core::realtime::RealtimeEvent::Row(row) => incoming.push(row),
                     hive_core::realtime::RealtimeEvent::Joined => {
                         self.status = Some("live".into());
                     }
@@ -1455,13 +1633,16 @@ impl eframe::App for HiveApp {
                     }
                 }
             }
+
+            for row in incoming {
+                self.apply_live_row(row);
+            }
         }
 
         if self.live_dirty && !self.busy {
             self.live_dirty = false;
             self.reload_current();
         }
-
         if self.screen == Screen::Land {
             self.landing(ui);
         } else {
@@ -1479,6 +1660,47 @@ impl eframe::App for HiveApp {
 }
 
 impl HiveApp {
+    /// Apply one live row without refetching the channel.
+    ///
+    /// New messages append, and edits, deletes and reactions re-fold from the log
+    /// this client already holds — so a busy channel updates in place instead of
+    /// scrolling and flickering on every insert.
+    fn apply_live_row(&mut self, row: Row) {
+        let Some(channel) = self.current.clone() else {
+            return;
+        };
+        if row.room != channel.room || self.messages.iter().any(|m| m.id == row.id) {
+            return;
+        }
+
+        // Decode and verify first, so no borrow of `self.server` is held while the
+        // log and messages are updated.
+        let verified: Result<(serde_json::Value, String), String> = match self.server.as_ref() {
+            Some(state) => match state.open_in(Some(&channel.id), &channel.room, &row) {
+                Ok(event) => {
+                    match verify_event(&event, state.secret.id(), &channel.room, row.created_at) {
+                        Ok(verified) => Ok((event, verified.uid)),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            None => return,
+        };
+
+        match verified {
+            Ok((event, uid)) => {
+                self.log.apply(row.id, row.created_at, &event, &uid);
+                let shown = shown_from_log(&self.log, &self.identity.uid());
+                self.messages = shown;
+            }
+            Err(e) => {
+                self.messages.push(untrusted(&row, e));
+                self.messages.sort_by_key(|m| m.id);
+            }
+        }
+    }
+
     fn reload_current(&mut self) {
         if let Some(channel) = self.current.clone() {
             self.select(channel);
@@ -1787,89 +2009,209 @@ impl HiveApp {
         }
     }
 
-    fn server_ui(&mut self, ui: &mut egui::Ui) {
-        // Responsive enough to matter: below this width the channel list would
-        // squeeze the chat, so it folds behind a button instead.
-        let narrow = ui.available_width() < 780.0;
+    /// The server rail: one bubble per server, the way Hive's own sidebar does it.
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        let rail_bg = self.palette.bg.gamma_multiply(0.82);
 
-        egui::Panel::top("top").frame(egui::Frame::NONE.fill(self.palette.bg2)).show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if narrow && ui.button("☰").on_hover_text("channels").clicked() {
-                    self.side_open = !self.side_open;
-                }
-                ui.label(RichText::new("Hive Lite").size(18.0).strong().color(self.palette.accent));
+        egui::Panel::left("rail")
+            .default_size(74.0)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(rail_bg))
+            .show(ui, |ui| {
+                ui.add_space(10.0);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        self.reload_current();
-                    }
-                    if ui.button("⚙ Settings").clicked() {
-                        self.settings_open = true;
-                    }
-                    if ui.button("⌂ Servers").clicked() {
+                let active_secret = self.secret.as_ref().map(|s| s.fragment());
+                let servers = self.known.clone();
+                let mut open: Option<String> = None;
+                let mut add = false;
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            for server in &servers {
+                                let active = active_secret.as_deref() == Some(server.secret.as_str());
+                                let response =
+                                    self.rail_bubble(ui, &initials(&server.name), active);
+                                let response = response.on_hover_text(&server.name);
+
+                                if response.clicked() && !active {
+                                    open = Some(server.secret.clone());
+                                }
+                                ui.add_space(6.0);
+                            }
+
+                            ui.add_space(2.0);
+                            if self.rail_add(ui).on_hover_text("add or join a server").clicked() {
+                                add = true;
+                            }
+                        });
+                    });
+
+                // account bubble, pinned to the bottom
+                let account = self.account_name.clone().unwrap_or_else(|| "?".into());
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    let response = self.rail_bubble(ui, &initials(&account), false);
+                    let tooltip = match &self.account_name {
+                        Some(name) => format!("{name} · signed in"),
+                        None => "not signed in".to_string(),
+                    };
+                    if response.on_hover_text(tooltip).clicked() {
                         self.servers_open = true;
                     }
-                    if self.busy {
-                        ui.spinner();
-                    }
                 });
+
+                if let Some(secret) = open {
+                    self.open_known(secret);
+                }
+                if add {
+                    self.go_landing();
+                }
             });
-            ui.add_space(6.0);
-        });
+    }
 
-        let show_side = !narrow || self.side_open;
-        if show_side {
-            egui::Panel::left("side")
-                .resizable(!narrow)
-                .default_size(260.0)
-                .frame(egui::Frame::NONE.fill(self.palette.bg2))
-                .show(ui, |ui| {
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                        RichText::new(self.server_name.clone().unwrap_or_else(|| "(unnamed)".into()))
-                            .strong()
-                            .size(16.0),
+    /// One server bubble. Active servers get the accent fill and a marker bar.
+    fn rail_bubble(&self, ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
+
+        let hovered = response.hovered();
+        let painter = ui.painter();
+        let center = rect.center();
+
+        let fill = if active {
+            self.palette.accent
+        } else if hovered {
+            self.palette.bg3
+        } else {
+            self.palette.bg3.gamma_multiply(0.7)
+        };
+
+        painter.circle_filled(center, 22.0, fill);
+
+        let text_color = if active {
+            self.palette.on_accent
+        } else {
+            self.palette.text
+        };
+
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(16.0),
+            text_color,
+        );
+
+        if active {
+            let marker = egui::Rect::from_min_size(
+                egui::pos2(rect.left() - 9.0, center.y - 14.0),
+                egui::vec2(4.0, 28.0),
+            );
+            painter.rect_filled(marker, 2.0, self.palette.text);
+        }
+
+        response
+    }
+
+    /// The "+" bubble at the end of the rail.
+    fn rail_add(&self, ui: &mut egui::Ui) -> egui::Response {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
+
+        let painter = ui.painter();
+        let fill = if response.hovered() {
+            self.palette.accent.gamma_multiply(0.22)
+        } else {
+            self.palette.bg3.gamma_multiply(0.7)
+        };
+
+        painter.circle_filled(rect.center(), 22.0, fill);
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "+",
+            egui::FontId::proportional(20.0),
+            self.palette.accent,
+        );
+
+        response
+    }
+
+    /// Channels for the open server.
+    fn channel_sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("side")
+            .default_size(238.0)
+            .resizable(true)
+            .frame(egui::Frame::NONE.fill(self.palette.bg2))
+            .show(ui, |ui| {
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new(
+                            self.server_name.clone().unwrap_or_else(|| "server".into()),
+                        )
+                        .strong()
+                        .size(15.0),
+                    );
+
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(8.0);
+                            if icon_button(ui, &self.palette, "⚙", "settings").clicked() {
+                                self.settings_open = true;
+                            }
+                            if icon_button(ui, &self.palette, "⟳", "reload").clicked() {
+                                self.reload_current();
+                            }
+                        },
                     );
                 });
 
-                if let Some(state) = &self.server {
-                    ui.label(
-                        RichText::new(short(state.secret.id(), 18))
-                            .small()
-                            .monospace()
-                            .color(self.palette.muted),
-                    );
-
-                    if state.is_protected() {
-                        let text = if state.unlocked() {
-                            format!("protected · key version {}", state.epoch())
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    if let Some(state) = &self.server {
+                        let (text, color) = if state.is_protected() {
+                            if state.unlocked() {
+                                (
+                                    format!("protected · key v{}", state.epoch()),
+                                    self.palette.muted,
+                                )
+                            } else {
+                                (
+                                    format!("locked · key v{}", state.epoch()),
+                                    self.palette.danger,
+                                )
+                            }
                         } else {
-                            format!("locked · key version {}", state.epoch())
+                            ("unprotected".to_string(), self.palette.muted)
                         };
-                        ui.label(RichText::new(text).small().color(if state.unlocked() {
-                            self.palette.muted
-                        } else {
-                            self.palette.danger
-                        }));
+                        ui.label(RichText::new(text).small().color(color));
                     }
-                }
-
-                ui.add_space(10.0);
-                if let Some(invite) = self.invite.clone() {
-                    if ui.button("Copy invite secret").clicked() {
-                        ui.ctx().copy_text(invite);
-                        self.status = Some("invite secret copied".into());
-                    }
-                }
+                });
 
                 ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(10.0);
-                label_small(ui, &self.palette, "CHANNELS");
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("CHANNELS")
+                            .size(11.0)
+                            .strong()
+                            .color(self.palette.muted),
+                    );
+                });
+                ui.add_space(6.0);
 
                 let mut pick = None;
+
                 for channel in &self.channels {
                     let selected = self
                         .current
@@ -1877,142 +2219,131 @@ impl HiveApp {
                         .map(|c| c.id == channel.id)
                         .unwrap_or(false);
 
-                    let text = RichText::new(format!("# {}", channel.name)).color(if selected {
-                        self.palette.on_accent
-                    } else {
-                        self.palette.text
-                    });
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 30.0),
+                        egui::Sense::click(),
+                    );
 
-                    let button = egui::Button::new(text)
-                        .fill(if selected { self.palette.accent } else { Color32::TRANSPARENT })
-                        .min_size(egui::vec2(ui.available_width(), 26.0));
+                    let hovered = response.hovered();
+                    let painter = ui.painter();
+                    let inner = rect.shrink2(egui::vec2(8.0, 3.0));
 
-                    if ui.add(button).clicked() {
+                    if selected {
+                        painter.rect_filled(inner, 6.0, self.palette.bg3);
+                    } else if hovered {
+                        painter.rect_filled(
+                            inner,
+                            6.0,
+                            self.palette.bg3.gamma_multiply(0.6),
+                        );
+                    }
+
+                    painter.text(
+                        egui::pos2(inner.left() + 10.0, inner.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("#  {}", channel.name),
+                        egui::FontId::proportional(14.0),
+                        if selected {
+                            self.palette.text
+                        } else {
+                            self.palette.muted
+                        },
+                    );
+
+                    if response.clicked() {
                         pick = Some(channel.clone());
                     }
                 }
-                if let Some(c) = pick {
-                    self.select(c);
+
+                if let Some(channel) = pick {
+                    self.select(channel);
                 }
 
                 if self.channels.is_empty() {
-                    ui.label(
-                        RichText::new("no channels yet — add one in Settings")
-                            .small()
-                            .color(self.palette.muted),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("no channels — add one in settings")
+                                .small()
+                                .color(self.palette.muted),
+                        );
+                    });
                 }
-                });
-        }
 
-        egui::Panel::bottom("statusbar")
-            .frame(egui::Frame::NONE.fill(self.palette.bg2))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // bottom: invite, status
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(10.0);
+
+                    if let Some(invite) = self.invite.clone() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            if ui
+                                .add_sized(
+                                    [ui.available_width() - 14.0, 26.0],
+                                    egui::Button::new(
+                                        RichText::new("Copy invite").size(12.0),
+                                    )
+                                    .fill(self.palette.bg3),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(invite);
+                                self.status = Some("invite copied".into());
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+
                     let text = self
                         .error
                         .clone()
                         .or_else(|| self.status.clone())
-                        .unwrap_or_else(|| "ready".into());
-                    let color = if self.error.is_some() { self.palette.danger } else { self.palette.muted };
-                    ui.label(RichText::new(text).small().color(color));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("you {}", short(&self.identity.uid(), 8)))
-                                .small()
-                                .color(self.palette.muted),
-                        );
-                    });
+                        .unwrap_or_default();
+                    if !text.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            let color = if self.error.is_some() {
+                                self.palette.danger
+                            } else {
+                                self.palette.muted
+                            };
+                            ui.label(RichText::new(text).size(11.0).color(color));
+                        });
+                    }
                 });
             });
+    }
 
-        egui::Panel::bottom("composer")
-            .frame(egui::Frame::NONE.fill(self.palette.bg))
-            .show(ui, |ui| {
-                ui.add_space(8.0);
-
-                if let Some((id, preview)) = self.reply_to.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("↩ replying to #{id}  {preview}"))
-                                .small()
-                                .color(self.palette.muted),
-                        );
-                        if ui.small_button("cancel").clicked() {
-                            self.reply_to = None;
-                        }
-                    });
-                }
-
-                if let Some((id, _)) = self.editing.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("✏ editing #{id}")).small().color(self.palette.accent));
-                        if ui.small_button("cancel").clicked() {
-                            self.editing = None;
-                            self.draft.clear();
-                        }
-                    });
-                }
-
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.reply_to = None;
-                    self.editing = None;
-                }
-
-                ui.horizontal(|ui| {
-                    let can_send = self.current.is_some();
-
-                    ui.add_enabled_ui(can_send, |ui| {
-                        let hint = if self.editing.is_some() {
-                            "Edit the message, Enter to save".to_string()
-                        } else {
-                            match &self.current {
-                                Some(c) => format!("Message #{}", c.name),
-                                None => "Message".into(),
-                            }
-                        };
-
-                        let response = ui.add_sized(
-                            [ui.available_width() - 96.0, 32.0],
-                            egui::TextEdit::singleline(&mut self.draft)
-                                .hint_text(hint)
-                                .desired_width(f32::INFINITY),
-                        );
-
-                        let entered = response.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                        if (primary(ui, &self.palette, "Send").clicked() || entered)
-                            && !self.draft.trim().is_empty()
-                        {
-                            self.send();
-                            response.request_focus();
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-            });
-
+    /// Channel header + messages.
+    fn chat_area(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.palette.bg))
             .show(ui, |ui| {
-                ui.add_space(10.0);
+                // header
                 ui.horizontal(|ui| {
-                    let title = match &self.current {
-                        Some(c) => format!("# {}", c.name),
-                        None => "No channel".into(),
-                    };
-                    ui.label(RichText::new(title).strong().size(16.0));
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new(match &self.current {
+                            Some(c) => format!("# {}", c.name),
+                            None => "no channel".into(),
+                        })
+                        .strong()
+                        .size(15.0),
+                    );
                     ui.label(
                         RichText::new(format!("{} messages", self.messages.len()))
-                            .small()
+                            .size(11.0)
                             .color(self.palette.muted),
                     );
                 });
-                ui.add_space(6.0);
-                ui.separator();
                 ui.add_space(8.0);
+                let line = ui.available_rect_before_wrap();
+                ui.painter().hline(
+                    line.x_range(),
+                    line.top(),
+                    egui::Stroke::new(1.0, self.palette.line.gamma_multiply(0.6)),
+                );
+                ui.add_space(4.0);
 
                 let mut actions: Vec<UiAction> = Vec::new();
 
@@ -2020,165 +2351,313 @@ impl HiveApp {
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.add_space(6.0);
+
                         for m in &self.messages {
                             let mine = m.uid == self.identity.uid();
-
-                            if let Some(target) = m.reply_to {
-                                ui.label(
-                                    RichText::new(format!("↩ replying to #{target}"))
-                                        .small()
-                                        .color(self.palette.muted),
-                                );
-                            }
-
-                            let blocks = hive_core::format::parse(&m.text);
-
-                            let row = ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&m.when).small().monospace().color(self.palette.muted),
-                                )
-                                .on_hover_text(format!("row #{}", m.id));
-
-                                let who = if mine {
-                                    "you".to_string()
-                                } else {
-                                    short(&m.uid, 8)
-                                };
-                                ui.label(
-                                    RichText::new(who)
-                                        .small()
-                                        .monospace()
-                                        .color(if mine { self.palette.accent } else { self.palette.link }),
-                                );
-
-                                if m.edited {
-                                    ui.label(RichText::new("(edited)").small().color(self.palette.muted));
-                                }
-
-                                if !m.trusted {
-                                    ui.label(RichText::new(&m.text).color(self.palette.danger));
-                                } else if let [hive_core::format::Block::Paragraph(inlines)] =
-                                    blocks.as_slice()
-                                {
-                                    for inline in inlines {
-                                        inline_text(ui, &self.palette, inline, false);
-                                    }
-                                }
-                            });
-
-                            // Anything richer than a single paragraph gets its own
-                            // rows: code blocks, quotes, lists.
-                            if m.trusted
-                                && !blocks.is_empty()
-                                && !matches!(
-                                    blocks.as_slice(),
-                                    [hive_core::format::Block::Paragraph(_)]
-                                )
-                            {
-                                message_body(ui, &self.palette, &blocks);
-                            }
-
-                            if !m.trusted {
-                                ui.label(
-                                    RichText::new(format!("⚠ {}", m.why))
-                                        .small()
-                                        .color(self.palette.danger),
-                                );
-                            } else if !m.reactions.is_empty() || row.response.hovered() {
-                                ui.horizontal(|ui| {
-                                    // Existing reactions, clickable to toggle.
-                                    for (emoji, count) in m.reactions.clone() {
-                                        let is_mine = m.mine.contains(&emoji);
-                                        let label = format!("{emoji} {count}");
-                                        let button = egui::Button::new(
-                                            RichText::new(label).small().color(if is_mine {
-                                                self.palette.on_accent
-                                            } else {
-                                                self.palette.muted
-                                            }),
-                                        )
-                                        .fill(if is_mine { self.palette.accent } else { self.palette.bg3 });
-
-                                        if ui.add(button).clicked() {
-                                            actions.push(UiAction::React(
-                                                m.id,
-                                                emoji.clone(),
-                                                !is_mine,
-                                            ));
-                                        }
-                                    }
-
-                                    // Quick reactions.
-                                    for (emoji, glyph) in
-                                        [("👍", "👍"), ("❤️", "❤"), ("😂", "😂")]
-                                    {
-                                        let button = egui::Button::new(
-                                            RichText::new(glyph).small().color(self.palette.muted),
-                                        )
-                                        .fill(Color32::TRANSPARENT);
-
-                                        if ui.add(button).on_hover_text("react").clicked() {
-                                            let on = !m.mine.iter().any(|e| e == emoji);
-                                            actions.push(UiAction::React(
-                                                m.id,
-                                                emoji.to_string(),
-                                                on,
-                                            ));
-                                        }
-                                    }
-
-                                    if ui.small_button("↩").on_hover_text("reply").clicked() {
-                                        actions.push(UiAction::Reply(m.id));
-                                    }
-
-                                    if mine {
-                                        if ui.small_button("✏").on_hover_text("edit").clicked() {
-                                            actions.push(UiAction::Edit(m.id));
-                                        }
-                                        if ui.small_button("🗑").on_hover_text("delete").clicked() {
-                                            actions.push(UiAction::Delete(m.id));
-                                        }
-                                    }
-                                });
-                            }
-
-                            ui.add_space(8.0);
+                            self.message_row(ui, m, mine, &mut actions);
                         }
 
                         if self.messages.is_empty() {
-                            ui.add_space(20.0);
-                            ui.label(
-                                RichText::new("Nothing here yet. Say something.")
-                                    .color(self.palette.muted),
-                            );
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("nothing here yet — say something")
+                                        .color(self.palette.muted),
+                                );
+                            });
                         }
+
+                        ui.add_space(8.0);
                     });
 
-                // Applied after the loop: the loop borrows `self.messages`.
                 for action in actions {
                     match action {
-                        UiAction::React(id, emoji, on) => self.react(id, &emoji, on),
-                        UiAction::Reply(id) => {
+                        UiAction::React(target, emoji, on) => {
+                            self.react(target, &emoji, on)
+                        }
+                        UiAction::Reply(target) => {
                             let preview = self
                                 .messages
                                 .iter()
-                                .find(|m| m.id == id)
+                                .find(|m| m.id == target)
                                 .map(|m| short(&m.text, 40))
                                 .unwrap_or_default();
-                            self.reply_to = Some((id, preview));
+                            self.reply_to = Some((target, preview));
                         }
-                        UiAction::Edit(id) => {
-                            if let Some(m) = self.messages.iter().find(|m| m.id == id) {
+                        UiAction::Edit(target) => {
+                            if let Some(m) = self.messages.iter().find(|m| m.id == target) {
+                                self.editing = Some((target, m.text.clone()));
                                 self.draft = m.text.clone();
-                                self.editing = Some((id, m.text.clone()));
                             }
                         }
-                        UiAction::Delete(id) => self.delete_message(id),
+                        UiAction::Delete(target) => self.delete_message(target),
                     }
                 }
             });
     }
 
+    /// One message: time gutter, author and body on one line, hover actions.
+    fn message_row(
+        &self,
+        ui: &mut egui::Ui,
+        m: &Shown,
+        mine: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let blocks = hive_core::format::parse(&m.text);
+
+        ui.horizontal_top(|ui| {
+            ui.add_space(18.0);
+
+            // time gutter
+            ui.allocate_ui_with_layout(
+                egui::vec2(46.0, 18.0),
+                egui::Layout::right_to_left(egui::Align::Min),
+                |ui| {
+                    ui.label(
+                        RichText::new(&m.when)
+                            .size(10.5)
+                            .color(self.palette.muted.gamma_multiply(0.85)),
+                    )
+                    .on_hover_text(format!("message #{}", m.id));
+                },
+            );
+
+            ui.add_space(4.0);
+
+            let column = ui.vertical(|ui| {
+                if let Some(target) = m.reply_to {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("↩ replying to #{target}"))
+                                .size(10.5)
+                                .color(self.palette.muted),
+                        );
+                    });
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    let author = if mine {
+                        "you".to_string()
+                    } else {
+                        short(&m.uid, 8)
+                    };
+
+                    ui.label(
+                        RichText::new(author)
+                            .size(13.0)
+                            .strong()
+                            .color(if mine {
+                                self.palette.accent
+                            } else {
+                                self.palette.link
+                            }),
+                    );
+
+                    if m.edited {
+                        ui.label(
+                            RichText::new("(edited)")
+                                .size(10.0)
+                                .color(self.palette.muted),
+                        );
+                    }
+
+                    if !m.trusted {
+                        ui.label(
+                            RichText::new("🔒 cannot read")
+                                .size(11.0)
+                                .color(self.palette.danger),
+                        )
+                        .on_hover_text(&m.why);
+                    } else if let [hive_core::format::Block::Paragraph(inlines)] =
+                        blocks.as_slice()
+                    {
+                        for inline in inlines {
+                            inline_text(ui, &self.palette, inline, false);
+                        }
+                    }
+
+                    ui.add_space(2.0);
+                });
+
+                if m.trusted
+                    && !blocks.is_empty()
+                    && !matches!(blocks.as_slice(), [hive_core::format::Block::Paragraph(_)])
+                {
+                    message_body(ui, &self.palette, &blocks);
+                }
+
+                if !m.reactions.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(1.0);
+                        for (emoji, count) in &m.reactions {
+                            let mine_here = m.mine.iter().any(|e| e == emoji);
+                            if reaction_chip(ui, &self.palette, emoji, *count, mine_here)
+                                .clicked()
+                            {
+                                actions.push(UiAction::React(m.id, emoji.clone(), !mine_here));
+                            }
+                        }
+                    });
+                }
+            });
+
+            let hovered = column.response.hovered();
+
+            if hovered {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Min),
+                    |ui| {
+                        ui.add_space(12.0);
+
+                        if mine && icon_button(ui, &self.palette, "✕", "delete").clicked() {
+                            actions.push(UiAction::Delete(m.id));
+                        }
+                        if mine && icon_button(ui, &self.palette, "✎", "edit").clicked() {
+                            actions.push(UiAction::Edit(m.id));
+                        }
+                        if icon_button(ui, &self.palette, "↩", "reply").clicked() {
+                            actions.push(UiAction::Reply(m.id));
+                        }
+                        for emoji in ["👍", "❤️", "😂"] {
+                            if icon_button(ui, &self.palette, emoji, emoji).clicked() {
+                                let on = !m.mine.iter().any(|e| e == emoji);
+                                actions.push(UiAction::React(m.id, emoji.to_string(), on));
+                            }
+                        }
+                    },
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+    }
+
+    /// The composer bar at the bottom of the chat.
+    fn composer_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("composer")
+            .frame(egui::Frame::NONE.fill(self.palette.bg))
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - 86.0);
+
+                        if let Some((id, preview)) = self.reply_to.clone() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("↩ {preview}"))
+                                        .size(11.0)
+                                        .color(self.palette.muted),
+                                );
+                                if ui.small_button("✕").on_hover_text("cancel reply").clicked() {
+                                    self.reply_to = None;
+                                }
+                            });
+                        }
+
+                        if let Some((id, _)) = self.editing.clone() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("✎ editing #{id}"))
+                                        .size(11.0)
+                                        .color(self.palette.accent),
+                                );
+                                if ui.small_button("✕").on_hover_text("cancel edit").clicked() {
+                                    self.editing = None;
+                                    self.draft.clear();
+                                }
+                            });
+                        }
+
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.reply_to = None;
+                            self.editing = None;
+                        }
+
+                        egui::Frame::NONE
+                            .fill(self.palette.bg3)
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(12, 2))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+
+                                let hint = match &self.current {
+                                    Some(c) => format!("Message #{}", c.name),
+                                    None => "Message".into(),
+                                };
+
+                                let response = ui.add_sized(
+                                    [ui.available_width(), 30.0],
+                                    egui::TextEdit::singleline(&mut self.draft)
+                                        .hint_text(hint)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(f32::INFINITY),
+                                );
+
+                                let entered = response.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                                if entered && !self.draft.trim().is_empty() {
+                                    self.send();
+                                    response.request_focus();
+                                }
+                            });
+                    });
+
+                    if ui
+                        .add_enabled(
+                            self.current.is_some() && !self.draft.trim().is_empty(),
+                            egui::Button::new(
+                                RichText::new("Send")
+                                    .color(self.palette.on_accent)
+                                    .strong(),
+                            )
+                            .fill(self.palette.accent)
+                            .min_size(egui::vec2(64.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        self.send();
+                    }
+                });
+                ui.add_space(8.0);
+            });
+    }
+
+    fn server_ui(&mut self, ui: &mut egui::Ui) {
+        let narrow = ui.available_width() < 820.0;
+
+        self.rail(ui);
+
+        if !narrow || self.side_open {
+            self.channel_sidebar(ui);
+        }
+
+        self.composer_bar(ui);
+        self.chat_area(ui);
+
+        // On a narrow window the channel list has no room; the rail's server
+        // bubbles still switch servers, and this button brings the list back.
+        if narrow && !self.side_open {
+            egui::Area::new(egui::Id::new("channels-toggle"))
+                .fixed_pos(egui::pos2(84.0, 8.0))
+                .show(ui.ctx(), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("# channels")
+                                .fill(self.palette.bg3)
+                                .corner_radius(8),
+                        )
+                        .clicked()
+                    {
+                        self.side_open = true;
+                    }
+                });
+        }
+    }
     fn servers_window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut open = self.servers_open;
@@ -2442,7 +2921,7 @@ fn selftest() -> Result<(), Box<dyn std::error::Error>> {
             println!("\n#{0}  ({1} rows)", channel.name, rows.len());
 
             for row in rows.iter().rev() {
-                let shown = fold(std::slice::from_ref(row), &state, channel, &identity.uid());
+                let (shown, _) = fold(std::slice::from_ref(row), &state, channel, &identity.uid());
                 let Some(message) = shown.into_iter().next() else {
                     continue;
                 };

@@ -20,6 +20,8 @@ eframe = { version = "0.38", default-features = false, features = [
     "system_fonts",
 ] }
 egui = "0.38"
+# Raw window handle, to paint the Windows title bar in the app's own colours.
+raw-window-handle = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }

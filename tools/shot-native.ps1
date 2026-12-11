@@ -41,8 +41,22 @@ if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }
 $env:HIVE_SUPABASE_URL = 'https://kkdoytehcvnjefuibvdj.supabase.co'
 $env:HIVE_SUPABASE_KEY = 'sb_publishable_zKwERBdWl9svJE8craZRmQ_NaR1JXI_'
 
-$proc = Start-Process -FilePath $exe -PassThru
-Start-Sleep -Seconds 5
+# Launch through cmd: Start-Process fails here with "operation cancelled by the
+# user" for this binary, while the shell's own start path works.
+& cmd /c start "" "$exe" | Out-Null
+
+$proc = $null
+for ($i = 0; $i -lt 60 -and -not $proc; $i++) {
+  Start-Sleep -Milliseconds 250
+  $proc = Get-Process hivelite -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+
+if (-not $proc) {
+  Write-Host "app did not start"
+  exit 1
+}
+
+Start-Sleep -Seconds 4
 
 $handles = [Win]::ForProcess([uint32]$proc.Id)
 Write-Host ("windows for pid {0}: {1}" -f $proc.Id, $handles.Count)

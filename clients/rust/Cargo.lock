@@ -1335,6 +1335,7 @@ dependencies = [
  "eframe",
  "egui",
  "hive-core",
+ "raw-window-handle",
  "serde_json",
  "tokio",
 ]
