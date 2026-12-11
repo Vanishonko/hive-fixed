@@ -604,6 +604,83 @@ impl HiveApp {
         save_known_servers(&self.known);
     }
 
+    /// Protect this server: register it and move everybody to a fresh epoch-1 key.
+    fn protect_server(&mut self) {
+        let Some(state) = self.server.clone() else { return };
+        self.busy = true;
+        self.error = None;
+
+        let identity = self.identity.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+                let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+                let members: Vec<(String, Vec<u8>)> =
+                    hive_core::chankeys::roster(&meta, &state)
+                        .into_iter()
+                        .filter_map(|m| m.ek.map(|ek| (m.uid, ek)))
+                        .collect();
+
+                hive_core::protect::protect_existing(&rest, &state.secret, &identity, &members)
+                    .await
+            }
+            .await;
+
+            let _ = tx.send(match result {
+                Ok(_) => Msg::Wrote,
+                Err(e) => Msg::Failed(format!("protect: {e}")),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Rotate the key, leaving out anyone named in `exclude`.
+    fn rotate_key(&mut self, exclude: Vec<String>) {
+        let Some(state) = self.server.clone() else { return };
+        self.busy = true;
+        self.error = None;
+
+        let identity = self.identity.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+                let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+                let members: Vec<(String, Vec<u8>)> =
+                    hive_core::chankeys::roster(&meta, &state)
+                        .into_iter()
+                        .filter_map(|m| m.ek.map(|ek| (m.uid, ek)))
+                        .collect();
+
+                hive_core::protect::rotate(
+                    &rest,
+                    &state.secret,
+                    &identity,
+                    &state.ring,
+                    &members,
+                    &exclude,
+                )
+                .await
+            }
+            .await;
+
+            let _ = tx.send(match result {
+                Ok(version) => {
+                    Msg::Failed(format!("rotated to key version {version}"))
+                }
+                Err(e) => Msg::Failed(format!("rotate: {e}")),
+            });
+            ctx.request_repaint();
+        });
+    }
+
     /// Replay the settings log and read the first channel.
     fn load_server(&mut self) {
         let Some(secret) = self.secret.clone() else { return };
@@ -2054,6 +2131,52 @@ impl HiveApp {
                         .small()
                         .color(self.palette.muted),
                 );
+
+                ui.add_space(14.0);
+                label_small(ui, &self.palette, "SERVER KEY");
+
+                let key_state = self
+                    .server
+                    .as_ref()
+                    .map(|state| (state.is_protected(), state.epoch(), state.unlocked()));
+
+                match key_state {
+                    Some((true, epoch, unlocked)) => {
+                        ui.label(
+                            RichText::new(format!("protected · key version {epoch}"))
+                                .small()
+                                .color(if unlocked {
+                                    self.palette.muted
+                                } else {
+                                    self.palette.danger
+                                }),
+                        );
+                        if ui
+                            .button("Rotate key")
+                            .on_hover_text(
+                                "A fresh key for everyone still in the server. Anyone left out \
+                                 cannot read what is posted afterwards.",
+                            )
+                            .clicked()
+                        {
+                            self.rotate_key(Vec::new());
+                        }
+                    }
+                    Some((false, _, _)) => {
+                        if ui.button("Protect this server").clicked() {
+                            self.protect_server();
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Kicks and bans become real: a fresh key goes to everyone, and \
+                                 the database refuses posts without the current write token.",
+                            )
+                            .small()
+                            .color(self.palette.muted),
+                        );
+                    }
+                    None => {}
+                }
 
                 ui.add_space(14.0);
                 label_small(ui, &self.palette, "CHANNELS");

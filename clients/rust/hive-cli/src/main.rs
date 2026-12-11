@@ -62,6 +62,14 @@ fn supabase_config() -> anyhow::Result<SupabaseConfig> {
     Ok(SupabaseConfig::from_env()?)
 }
 
+/// The roster as (uid, ECDH public point) pairs, for wrapping keys.
+fn roster_pairs(meta: &[hive_core::model::Row], state: &ServerState) -> Vec<(String, Vec<u8>)> {
+    hive_core::chankeys::roster(meta, state)
+        .into_iter()
+        .filter_map(|member| member.ek.map(|ek| (member.uid, ek)))
+        .collect()
+}
+
 /// Resolve a channel by name or id in a server's settings log.
 async fn channel_for(
     rest: &Rest,
@@ -505,6 +513,69 @@ async fn main() -> anyhow::Result<()> {
             }
 
             println!("{seen} live row(s)");
+        }
+
+        "protect" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "protect");
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+
+            if state.is_protected() {
+                anyhow::bail!("this server is already protected (key version {})", state.epoch());
+            }
+
+            let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+            let members = roster_pairs(&meta, &state);
+
+            let protection =
+                hive_core::protect::protect_existing(&rest, &state.secret, &identity, &members)
+                    .await?;
+
+            println!("protected at key version {}", protection.epoch);
+            println!("manage     {}", protection.manage);
+            println!("owner      {}", protection.owner);
+            println!();
+            println!("Keep those two tokens: they rotate the key and revoke invites.");
+        }
+
+        "rotate" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "rotate");
+            // Anything after the secret is a uid to leave out of the new key.
+            let exclude: Vec<String> = args.iter().skip(2).cloned().collect();
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+
+            if !state.is_protected() {
+                anyhow::bail!("this server is not protected, so it has no key to rotate");
+            }
+
+            let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+            let members = roster_pairs(&meta, &state);
+
+            let next = hive_core::protect::rotate(
+                &rest,
+                &state.secret,
+                &identity,
+                &state.ring,
+                &members,
+                &exclude,
+            )
+            .await?;
+
+            println!(
+                "rotated to key version {next}; {} member(s) got the new key{}",
+                members.len(),
+                if exclude.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} left out", exclude.len())
+                }
+            );
         }
 
         "say" => {

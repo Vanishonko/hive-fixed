@@ -88,10 +88,15 @@ pub async fn protect_new(
 
 /// Protect an existing server: move it to epoch 1 with a fresh random key, and tell
 /// the members about it.
+///
+/// `members` is the roster as `(uid, ECDH public point)`. Everyone addressable gets
+/// the new key wrapped to them; a member without an ECDH key cannot be reached and
+/// is left on the old epoch (which is exactly what "older client" means here).
 pub async fn protect_existing(
     rest: &Rest,
     server: &ServerSecret,
     identity: &Identity,
+    members: &[(String, Vec<u8>)],
 ) -> Result<Protection> {
     let manage = random_token()?;
     let owner = random_token()?;
@@ -115,11 +120,12 @@ pub async fn protect_existing(
     )
     .await?;
 
-    // Wrap K1 for every member we can address. Without the roster that is just us.
+    let recipients = reachable(members, identity, &[]);
+
     let wraps = wrap_for(
         server,
         identity,
-        &[(identity.uid(), identity.ecdh_public_bytes())],
+        &recipients,
         1,
         &new_key_b64,
         Some(&manage),
@@ -153,16 +159,41 @@ pub async fn protect_existing(
     })
 }
 
-/// Rotate a protected server to a new key version.
+/// Members to wrap a new key for: everyone addressable, always including this
+/// device even if the caller's roster is stale or empty.
+fn reachable(
+    members: &[(String, Vec<u8>)],
+    identity: &Identity,
+    exclude: &[String],
+) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = members
+        .iter()
+        .filter(|(uid, ek)| {
+            !exclude.iter().any(|x| x == uid) && ek.len() == 65 && uid != &identity.uid()
+        })
+        .cloned()
+        .collect();
+
+    // Never leave ourselves out: a rotation that locks its author out is a bug.
+    if !exclude.iter().any(|x| x == &identity.uid()) {
+        out.push((identity.uid(), identity.ecdh_public_bytes()));
+    }
+
+    out
+}
+
+/// Rotate a protected server to a new key version, wrapping it to every reachable
+/// member except `exclude`.
 ///
-/// Refuses when the settings log declares members this build cannot address, rather
-/// than silently rotating a key that half the server would never receive — that
-/// would lock everyone else out.
+/// This is what makes a kick real: the kicked device is not among the recipients, so
+/// it cannot read anything sealed after this point.
 pub async fn rotate(
     rest: &Rest,
     server: &ServerSecret,
     identity: &Identity,
     ring: &KeyRing,
+    members: &[(String, Vec<u8>)],
+    exclude: &[String],
 ) -> Result<u32> {
     let current = ring.current.max(1);
     let next = current + 1;
@@ -194,10 +225,26 @@ pub async fn rotate(
     )
     .await?;
 
+    // The previous key sealed under the new one, so a member who joins later can
+    // walk back through the chain (upstream `hive/prev`).
+    let previous_key = ring
+        .key(current)
+        .map(|k| b64u(k))
+        .unwrap_or_default();
+    let prev_aad = format!("hive/prev|{}|{}", server.id(), next);
+    let prev = crate::crypto::seal(
+        &new_key,
+        &prev_aad,
+        &serde_json::to_vec(&json!({ "k": previous_key }))?,
+        false,
+    )?;
+
+    let recipients = reachable(members, identity, exclude);
+
     let wraps = wrap_for(
         server,
         identity,
-        &[(identity.uid(), identity.ecdh_public_bytes())],
+        &recipients,
         next,
         &new_key_b64,
         Some(&manage),
@@ -211,6 +258,10 @@ pub async fn rotate(
     obj.insert("epk".into(), json!(wraps.epk));
     obj.insert("w".into(), Value::Array(wraps.w));
     obj.insert("kid".into(), json!(key_id(&new_key_b64)));
+    obj.insert(
+        "prev".into(),
+        json!({ "iv": prev.iv, "ct": prev.ct }),
+    );
 
     let event = new_key_event(
         &server.keys.kx,
@@ -312,8 +363,32 @@ mod tests {
     }
 
     #[test]
-    fn wraps_open_for_the_addressed_member_only() {
-        let server = ServerSecret::from_slice(&[41u8; 32]).unwrap();
+    fn a_kicked_member_is_not_a_recipient_and_the_author_always_is() {
+        let me = Identity::generate();
+        let kicked = Identity::generate();
+        let other = Identity::generate();
+
+        let members = vec![
+            (me.uid(), me.ecdh_public_bytes()),
+            (kicked.uid(), kicked.ecdh_public_bytes()),
+            (other.uid(), other.ecdh_public_bytes()),
+        ];
+
+        let recipients = reachable(&members, &me, &[kicked.uid()]);
+        let uids: Vec<String> = recipients.iter().map(|(uid, _)| uid.clone()).collect();
+
+        assert!(!uids.contains(&kicked.uid()), "the kicked member must be left out");
+        assert!(uids.contains(&other.uid()), "everyone else must still get the key");
+        assert_eq!(uids.iter().filter(|u| *u == &me.uid()).count(), 1, "never twice");
+
+        // Even with a stale roster that does not mention us, we keep the key.
+        let recipients = reachable(&[], &me, &[]);
+        assert_eq!(recipients.len(), 1);
+        assert_eq!(recipients[0].0, me.uid());
+    }
+
+    #[test]
+    fn wraps_open_for_the_addressed_member_only() {        let server = ServerSecret::from_slice(&[41u8; 32]).unwrap();
         let me = Identity::generate();
         let other = Identity::generate();
 
