@@ -115,4 +115,50 @@ impl Rest {
             .await?;
         Ok(rows.into_iter().next())
     }
+
+    /// Append one sealed row and return what the database stored.
+    ///
+    /// This is the direct-insert path, which `setup-servers.sql`'s policy allows
+    /// only for servers that are **not** registered in `hive_servers` (the
+    /// "legacy unprotected server" case). A protected server has to go through
+    /// `hive_post` with a write token; that is a later step, and this function
+    /// fails loudly rather than silently when the gate rejects the row.
+    pub async fn insert(&self, server: &str, room: &str, iv: &str, ct: &str) -> Result<Row> {
+        let url = format!("{}/rest/v1/messages", self.cfg.url);
+        let body = serde_json::json!({
+            "server": server,
+            "room": room,
+            "iv": iv,
+            "ct": ct,
+        });
+
+        let resp = self
+            .http
+            .post(url)
+            .query(&[("select", COLUMNS)])
+            .header("apikey", &self.cfg.anon_key)
+            .header("Authorization", format!("Bearer {}", self.cfg.anon_key))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            // Without this PostgREST answers 201 with an empty body.
+            .header("Prefer", "return=representation")
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(Error::Backend {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let rows: Vec<Row> = resp.json().await?;
+        rows.into_iter().next().ok_or_else(|| Error::Backend {
+            status: status.as_u16(),
+            body: "insert returned no row".into(),
+        })
+    }
 }

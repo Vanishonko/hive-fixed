@@ -24,8 +24,8 @@ ruthless about the surface.
 | whole repo | 54,434 lines across 119 files (≈42k excluding markdown) |
 | `style.css` | 3,853 lines |
 | `theme.js` | 1,964 lines |
-| docs | 81 feature documents, `README` 877 lines, `HANDOFF` 1,670 lines |
-| backend | 12 tables, ~45 RPCs, 16 setup SQL files (2,169 lines) |
+| docs | 72 dated reports (~10k lines), `README` 1,086 lines, `HANDOFF` 1,839 lines |
+| backend | 12 tables, ~45 RPCs, 16 SQL files (2,366 lines) |
 | peripherals | 39 MCP tools, 45 plugin API methods, 18 plugin permissions |
 
 The monolith is dense and handwritten-dense, not generated filler: 242
@@ -221,11 +221,40 @@ decision can wait.
 
 ## 10. Scope
 
-Pending `docs/map/features.md`; the working rule is: **keep what carries the three
-sentences, cut what doesn't.** Servers, channels, E2EE messages with replies and
-reactions, presence, typing, files, the settings log, roles/permissions and key
-rotation are core. Themes, plugins, bots, MCP, polls, checklists, role pickers,
-edit history, view-once, send-later, message cards and effect themes are earn-back.
+The full inventory is in `docs/map/features.md`: **131 features — 33 core, 25 for
+v2, 52 cut, 21 cut-and-sell**. A core-only v1 is ≈13,000 lines, about a third of
+today's app; core plus v2 is ≈25,000, about two thirds.
+
+**Keep (33).** Encrypted realtime channel messaging (history, replies, edit,
+delete, reactions, formatting, mentions); presence and typing; servers, channels,
+categories; invite links with expiry, use limits and revocation; protected
+servers (versioned keys, write-token gate, kick/ban/rekey, real deletes,
+ownership transfer); roles, permissions and overrides; private channels with
+per-channel keys; member list and profiles; encrypted files and the image viewer;
+pins and jump-to-present; unread markers and notifications; disappearing
+messages; identity and a trimmed setup wizard; light/dark/system; responsive
+layout.
+
+**Cut (52).** The largest single win is the appearance cluster — effect themes and
+their editor, message bubbles and text styling, message cards, channel and
+member-list effects, custom themes and backgrounds, scrollbars, the UI icon set,
+grouped menus, the composer drawer, settings search — roughly **6,000 lines** that
+do not carry a single conversation. Also cut: role pickers, warnings, nicknames,
+member tabs, slowmode, forum and media channels, welcome screens, folders, quick
+switcher, keyboard shortcut layer, custom status, keyword alerts, edit history,
+checklists, drafts, slash commands, syntax highlighting, reminders, guests, the
+legacy claim path and demo mode as a product story.
+
+**Cut and sell (21).** Genuinely good, cleanly separable: the plugin platform, the
+AI bridge and modes, bot settings and approvals, the MCP server, the Claude and
+Jira bots, notes-to-self, polls, dice, the issue board, send-later, GIFs, custom
+emoji, voice transcripts and the theme studio. These are the parts worth
+extracting later rather than carrying in v1.
+
+**The line that matters:** the three identity features — *the invite link is the
+key*, *protected servers*, *per-channel keys* — are non-negotiable, because they
+are the only reasons to use this over Discord. Anything that weakens them is not
+a cut, it is a rewrite of the product.
 
 "Condense" here means deleting features, not minifying code. Terser would save
 bytes, destroy reviewability, and leave every one of the five faults in place.

@@ -15,6 +15,10 @@ import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// The canonical-JSON cases below are computed with the real browser module, not
+// a second copy of the algorithm, so the fixture cannot drift from the app.
+import { canon } from "../clients/web/src/core/canon.js";
+
 const here = dirname(fileURLToPath(import.meta.url));
 const outPath = join(here, "..", "clients", "rust", "hive-core", "tests", "vectors.json");
 
@@ -120,7 +124,68 @@ const out = {
   derivation,
   sealed,
   sealed_zip: sealedZip,
+  signing: await signingVectors(),
 };
+
+// ---------------------------------------------------------------- canon
+//
+// Canonical JSON is what signatures cover, so a difference of one byte means
+// every event from that client is rejected as forged. Each case is
+// `canon(JSON.parse(json))`, and the Rust test asserts the same result.
+function canonCases() {
+  const cases = [
+    ["flat object sorts keys", { b: 1, a: 2 }],
+    ["nested sorts at every level", { z: { b: 1, a: 2 }, a: [] }],
+    ["string escapes", { t: 'a"b\nc\td\\e' }],
+    ["integers", { a: 1, b: -3, c: 0, d: 9007199254740991 }],
+    ["booleans and null", { a: true, b: false, c: null }],
+    ["unicode stays raw", { n: "héllo ✓ 😀", r: "日本語" }],
+    ["array order is kept", { xs: [3, 1, 2] }],
+    ["nested arrays", { m: [[1, 2], [3]] }],
+    ["empty containers", { o: {}, a: [] }],
+    ["keys that look like numbers", { 10: "a", 2: "b" }],
+  ];
+  return cases.map(([name, value]) => ({
+    name,
+    json: JSON.stringify(value),
+    canon: canon(value),
+  }));
+}
+
+out.canon = canonCases();
+
+// ---------------------------------------------------------------- signing
+//
+// ECDSA P-256 over SHA-256, raw r||s (64 bytes), base64url. This is the encoding
+// WebCrypto produces and the one the app expects; DER would be the classic way to
+// get this wrong, so the fixture pins it.
+async function signingVectors() {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ]);
+
+  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  const pub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)); // 65, uncompressed
+  const payload = '{"k":"msg","t":"hi"}|' + derivation.id + "|" + derivation.room_general;
+
+  const sig = new Uint8Array(
+    await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, enc.encode(payload)),
+  );
+
+  const pubHash = new Uint8Array(await crypto.subtle.digest("SHA-256", pub));
+
+  return {
+    // The private scalar as base64url, so Rust can import the same key.
+    priv_b64u: jwk.d,
+    pub_b64u: b64u(pub),
+    pub_hex: hex(pub),
+    payload,
+    sig_b64u: b64u(sig),
+    sig_len: sig.length,
+    uid: b64u(pubHash).slice(0, 22),
+  };
+}
 
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, JSON.stringify(out, null, 2) + "\n");

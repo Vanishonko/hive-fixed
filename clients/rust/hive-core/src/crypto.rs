@@ -165,6 +165,22 @@ impl ServerSecret {
         &self.secret
     }
 
+    /// A fresh random secret — a new server.
+    pub fn generate() -> Result<Self> {
+        use rand::RngCore;
+        let mut secret = [0u8; KEY_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut secret);
+        Self::from_slice(&secret)
+    }
+
+    /// The `#fragment` of the invite link: the secret, base64url.
+    ///
+    /// This is the only thing a user has to keep. Losing it loses the server;
+    /// leaking it hands over the server.
+    pub fn fragment(&self) -> String {
+        b64u(&self.secret)
+    }
+
     pub fn id(&self) -> &str {
         &self.keys.id
     }

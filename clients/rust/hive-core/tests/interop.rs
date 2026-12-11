@@ -123,8 +123,7 @@ fn decrypts_a_deflated_payload_sealed_by_the_browser() {
 }
 
 #[test]
-fn rejects_a_row_with_the_wrong_aad() {
-    let v = vectors();
+fn rejects_a_row_with_the_wrong_aad() {    let v = vectors();
     let d = &v["derivation"];
     let sealed = &v["sealed"];
 
@@ -140,4 +139,71 @@ fn rejects_a_row_with_the_wrong_aad() {
         sealed["ct_b64u"].as_str().unwrap(),
     );
     assert!(err.is_err(), "aad must be authenticated");
+}
+
+#[test]
+fn canonical_json_matches_the_browser() {
+    let v = vectors();
+    let cases = v["canon"].as_array().expect("canon cases");
+
+    assert!(!cases.is_empty(), "expected canon fixtures");
+
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or("?");
+        let json: serde_json::Value =
+            serde_json::from_str(case["json"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            hive_core::canon::canon(&json),
+            case["canon"].as_str().unwrap(),
+            "canon mismatch for case: {name}"
+        );
+    }
+}
+
+#[test]
+fn verifies_and_reproduces_a_browser_signature() {
+    let v = vectors();
+    let s = &v["signing"];
+
+    let public = hive_core::crypto::unb64u(s["pub_b64u"].as_str().unwrap()).unwrap();
+    let payload = s["payload"].as_str().unwrap().as_bytes();
+    let browser_sig = s["sig_b64u"].as_str().unwrap();
+
+    // The critical direction: a row signed by the browser must verify in Rust, or
+    // a Rust client cannot read anything anyone else wrote.
+    hive_core::identity::verify(&public, payload, browser_sig)
+        .expect("must verify a WebCrypto-signed payload");
+
+    // The uid derives from the public point, the same way.
+    assert_eq!(
+        hive_core::identity::uid_of(&public),
+        s["uid"].as_str().unwrap(),
+        "uid derivation"
+    );
+
+    // And the same key imported from its scalar is the same identity.
+    let id = hive_core::identity::Identity::from_b64(s["priv_b64u"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        id.public_b64(),
+        s["pub_b64u"].as_str().unwrap(),
+        "imported key must produce the same public point"
+    );
+
+    // A signature we produce verifies under the browser's public key, which is
+    // what makes a Rust client able to post.
+    let ours = id.sign(payload);
+    hive_core::identity::verify(&public, payload, &ours).expect("our signature must verify");
+}
+
+#[test]
+fn rejects_der_encoded_signatures() {
+    let v = vectors();
+    let s = &v["signing"];
+    let public = hive_core::crypto::unb64u(s["pub_b64u"].as_str().unwrap()).unwrap();
+    let payload = s["payload"].as_str().unwrap().as_bytes();
+
+    // A 70-byte DER signature must be refused, not silently misinterpreted.
+    let der_like = hive_core::crypto::b64u(&[0x30, 0x44, 0x02, 0x20, 0, 0, 0, 0]);
+    let err = hive_core::identity::verify(&public, payload, &der_like);
+    assert!(err.is_err(), "DER must not be accepted");
 }
