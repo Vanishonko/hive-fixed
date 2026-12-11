@@ -37,9 +37,11 @@ pub fn apply(ctx: &egui::Context) {
         visuals.window_corner_radius = 10.into();
 
         style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.interact_size.y = 26.0;
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(14.0, 7.0);
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.window_margin = egui::Margin::same(16);
+        style.spacing.menu_margin = egui::Margin::same(10);
 
         style.text_styles.insert(TextStyle::Heading, FontId::proportional(21.0));
         style.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));

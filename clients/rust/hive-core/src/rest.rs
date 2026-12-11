@@ -116,6 +116,60 @@ impl Rest {
         Ok(rows.into_iter().next())
     }
 
+    /// Call a Postgres function through PostgREST.
+    ///
+    /// Every privileged operation in Hive is an RPC rather than a table write:
+    /// `hive_post` (protected-server writes), `hive_server_register`,
+    /// `hive_kdf` / `hive_login` (accounts), `hive_invite_open`. The tables
+    /// themselves are either unreadable or insert-only for the anon key, so this
+    /// is the only door for anything that is not a direct row read.
+    ///
+    /// Returns whatever the function returns: an object, an array, or a scalar.
+    pub async fn rpc(&self, function: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
+        let url = format!("{}/rest/v1/rpc/{}", self.cfg.url, function);
+
+        let resp = self
+            .http
+            .post(url)
+            .header("apikey", &self.cfg.anon_key)
+            .header("Authorization", format!("Bearer {}", self.cfg.anon_key))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(args)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        if !status.is_success() {
+            // Postgres `raise exception` text arrives as {"message": "..."} and is
+            // written for humans ("This server isn't protected", "Wrong password").
+            // Passing it through unchanged is the difference between a usable error
+            // and a status code.
+            let detail = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(|m| m.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or(body);
+
+            return Err(Error::Backend {
+                status: status.as_u16(),
+                body: detail,
+            });
+        }
+
+        if body.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+
+        serde_json::from_str(&body).map_err(Error::from)
+    }
+
     /// Append one sealed row and return what the database stored.
     ///
     /// This is the direct-insert path, which `setup-servers.sql`'s policy allows

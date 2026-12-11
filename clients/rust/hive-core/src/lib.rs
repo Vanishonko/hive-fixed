@@ -21,6 +21,7 @@ pub mod crypto;
 pub mod error;
 pub mod event;
 pub mod identity;
+pub mod keys;
 pub mod layer;
 pub mod model;
 pub mod rest;

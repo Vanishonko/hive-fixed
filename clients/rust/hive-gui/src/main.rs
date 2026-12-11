@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, Color32, RichText};
 use hive_core::config::SupabaseConfig;
-use hive_core::crypto::ServerSecret;
+use hive_core::crypto::{unb64u, ServerSecret};
 use hive_core::event::{new_message, open_row, verify_event};
 use hive_core::identity::Identity;
 use hive_core::model::Row;
@@ -523,18 +523,43 @@ fn paste_clipboard() -> Option<String> {
 fn load_or_create_identity() -> Identity {
     let path = identity_path();
 
-    if let Ok(saved) = std::fs::read_to_string(&path) {
-        if let Ok(id) = Identity::from_b64(saved.trim()) {
-            return id;
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+
+        match lines.as_slice() {
+            // Two lines: signing scalar, then ECDH scalar.
+            [sign, ecdh] => {
+                if let (Ok(s), Ok(e)) = (unb64u(sign), unb64u(ecdh)) {
+                    if let Ok(id) = Identity::from_parts(&s, &e) {
+                        return id;
+                    }
+                }
+            }
+            // A file from before ECDH existed: keep the signing identity (so the uid
+            // other people see does not change) and mint the ECDH half, then rewrite.
+            [sign] => {
+                if let Ok(id) = Identity::from_b64(sign) {
+                    save_identity(&path, &id);
+                    return id;
+                }
+            }
+            _ => {}
         }
     }
 
     let id = Identity::generate();
+    save_identity(&path, &id);
+    id
+}
+
+fn save_identity(path: &std::path::Path, id: &Identity) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&path, id.private_b64());
-    id
+    let _ = std::fs::write(
+        path,
+        format!("{}\n{}\n", id.private_b64(), id.ecdh_private_b64()),
+    );
 }
 
 fn identity_path() -> PathBuf {
