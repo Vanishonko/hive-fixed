@@ -516,6 +516,16 @@ async fn main() -> anyhow::Result<()> {
         }
 
         "protect" => {
+            // Irreversible: the invite link stops being the key and anyone not
+            // reachable loses access. Never on a bare command.
+            if !args.iter().any(|a| a == "--yes") {
+                println!(
+                    "protecting a server changes its key permanently and cannot be undone.\n\
+                     re-run with --yes to proceed."
+                );
+                return Ok(());
+            }
+
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "protect");
             let server = ServerSecret::from_link(&fragment)?;
@@ -541,6 +551,15 @@ async fn main() -> anyhow::Result<()> {
         }
 
         "rotate" => {
+            // Irreversible: everyone not reached stops reading new messages.
+            if !args.iter().any(|a| a == "--yes") {
+                println!(
+                    "rotating changes the server key permanently and cannot be undone.\n\
+                     re-run with --yes to proceed."
+                );
+                return Ok(());
+            }
+
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "rotate");
             // Anything after the secret is a uid to leave out of the new key.

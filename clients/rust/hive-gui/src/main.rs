@@ -181,6 +181,13 @@ enum LandingTab {
     Server,
 }
 
+/// A destructive action waiting for confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    Protect,
+    Rotate,
+}
+
 enum UiAction {
     React(i64, String, bool),
     Reply(i64),
@@ -283,6 +290,8 @@ struct HiveApp {
     theme_name: String,
     /// A server to open on the first frame (`--open <secret>` or `HIVE_SECRET`).
     autostart: Option<String>,
+    /// A key operation waiting for the user to confirm it.
+    confirm: Option<Confirm>,
     /// Whether we have tried to resume a saved session this run.
     resume_attempted: bool,
 
@@ -301,7 +310,76 @@ struct HiveApp {
     busy: bool,
 }
 
+
 impl HiveApp {
+    /// A modal for the two operations that change keys and cannot be undone.
+    fn confirm_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(action) = self.confirm else { return };
+        let palette = self.palette;
+
+        let mut cancel = false;
+        let mut go = false;
+
+        egui::Window::new("Confirm")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(440.0)
+            .show(&ctx, |ui| {
+                let (title, detail) = match action {
+                    Confirm::Protect => (
+                        "Protect this server?",
+                        "Everyone still in the server gets a fresh key, and from then on the \
+                         database refuses posts without it. The invite link stops being the key. \
+                         Anyone not reachable loses access. This cannot be undone.",
+                    ),
+                    Confirm::Rotate => (
+                        "Rotate the key?",
+                        "A new key version goes to every member this client can reach. Anyone it \
+                         cannot reach will not read what is posted afterwards. This cannot be \
+                         undone.",
+                    ),
+                };
+
+                ui.label(RichText::new(title).strong().size(15.0));
+                ui.add_space(6.0);
+                ui.label(RichText::new(detail).size(12.5).color(palette.muted));
+                ui.add_space(16.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Yes, rotate")
+                                    .color(palette.on_accent)
+                                    .strong(),
+                            )
+                            .fill(palette.accent),
+                        )
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.confirm = None;
+        }
+
+        if go {
+            self.confirm = None;
+            match action {
+                Confirm::Protect => self.protect_server(),
+                Confirm::Rotate => self.rotate_key(Vec::new()),
+            }
+        }
+    }
+
     fn new(
         cc: &eframe::CreationContext<'_>,
         palette: Palette,
@@ -352,6 +430,7 @@ impl HiveApp {
             theme_name,
             resume_attempted: false,
             autostart,
+            confirm: None,
             settings_open: false,
             rename_input: String::new(),
             new_channel_input: String::new(),
@@ -1702,7 +1781,12 @@ impl eframe::App for HiveApp {
         if self.servers_open {
             self.servers_window(ui);
         }
+
+        if self.confirm.is_some() {
+            self.confirm_window(ui);
+        }
     }
+
 }
 
 impl HiveApp {
@@ -2997,12 +3081,13 @@ impl HiveApp {
                             )
                             .clicked()
                         {
-                            self.rotate_key(Vec::new());
+                            // Destructive and not undoable: never on a single click.
+                            self.confirm = Some(Confirm::Rotate);
                         }
                     }
                     Some((false, _, _)) => {
                         if ui.button("Protect this server").clicked() {
-                            self.protect_server();
+                            self.confirm = Some(Confirm::Protect);
                         }
                         ui.label(
                             RichText::new(
