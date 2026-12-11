@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// `id` is a `bigint identity`, so it is a stable cursor for pagination even
 /// when two rows share a timestamp.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Row {
     pub id: i64,
     pub server: String,

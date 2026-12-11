@@ -58,6 +58,10 @@ fn api() -> anyhow::Result<Rest> {
     Ok(Rest::new(SupabaseConfig::from_env()?)?)
 }
 
+fn supabase_config() -> anyhow::Result<SupabaseConfig> {
+    Ok(SupabaseConfig::from_env()?)
+}
+
 /// Resolve a channel by name or id in a server's settings log.
 async fn channel_for(
     rest: &Rest,
@@ -436,6 +440,71 @@ async fn main() -> anyhow::Result<()> {
                 recipients.len(),
                 events.len()
             );
+        }
+
+        "watch" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "watch");
+            let selector = args.get(2).cloned().unwrap_or_else(|| "general".into());
+            let seconds: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let channel = channel_for(&rest, &state, &selector).await?;
+
+            let ids = vec![
+                state.secret.keys.pid.clone(),
+                state.secret.id().to_string(),
+            ];
+            let mut realtime = hive_core::realtime::subscribe(supabase_config()?, ids).await?;
+
+            println!(
+                "watching #{} for {seconds}s (post something to see it arrive)",
+                channel.name
+            );
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let mut seen = 0usize;
+
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    event = realtime.events.recv() => {
+                        let Some(event) = event else { break };
+                        match event {
+                            hive_core::realtime::RealtimeEvent::Joined => {
+                                println!("  joined the realtime channel");
+                            }
+                            hive_core::realtime::RealtimeEvent::Error(e) => {
+                                println!("  error: {e}");
+                            }
+                            hive_core::realtime::RealtimeEvent::Row(row) => {
+                                if row.room != channel.room {
+                                    continue;
+                                }
+                                seen += 1;
+                                match state.open_in(Some(&channel.id), &channel.room, &row) {
+                                    Ok(value) => {
+                                        let text = value
+                                            .get("t")
+                                            .and_then(|t| t.as_str())
+                                            .unwrap_or("<no text>");
+                                        println!(
+                                            "  live row #{} {}: {text}",
+                                            row.id,
+                                            row.created_at.format("%H:%M:%S")
+                                        );
+                                    }
+                                    Err(e) => println!("  live row #{} unreadable: {e}", row.id),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            println!("{seen} live row(s)");
         }
 
         "say" => {

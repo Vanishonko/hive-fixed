@@ -133,6 +133,8 @@ enum Msg {
         identity: Identity,
         recovery: Option<String>,
     },
+    /// A realtime subscription is live.
+    Live(hive_core::realtime::Realtime),
     /// A settings write landed; reload from the log.
     Wrote,
     Failed(String),
@@ -177,6 +179,11 @@ struct HiveApp {
     current_keyed: bool,
     messages: Vec<Shown>,
     invite: Option<String>,
+
+    /// Live row feed for the open server, if connected.
+    realtime: Option<hive_core::realtime::Realtime>,
+    /// A live row arrived for the open channel; refetch when the UI is free.
+    live_dirty: bool,
 
     // server settings
     settings_open: bool,
@@ -227,6 +234,8 @@ impl HiveApp {
             current_keyed: false,
             messages: Vec::new(),
             invite: None,
+            realtime: None,
+            live_dirty: false,
             settings_open: false,
             rename_input: String::new(),
             new_channel_input: String::new(),
@@ -874,6 +883,12 @@ impl eframe::App for HiveApp {
                     messages,
                     keyed,
                 } => {
+                    let server_ids = vec![
+                        state.secret.keys.pid.clone(),
+                        state.secret.id().to_string(),
+                    ];
+                    self.realtime = None;
+
                     self.server = Some(state);
                     self.server_name = name.or(self.server_name.take());
                     self.rename_input = self.server_name.clone().unwrap_or_default();
@@ -883,6 +898,28 @@ impl eframe::App for HiveApp {
                     self.current_keyed = keyed;
                     self.status = Some("connected".into());
                     self.error = None;
+
+                    // Live updates: one websocket per open server.
+                    let config = self.config.clone();
+                    let tx = self.tx.clone();
+                    let ctx = self.egui_ctx.clone();
+                    self.runtime.spawn(async move {
+                        match hive_core::realtime::subscribe(config, server_ids).await {
+                            Ok(subscription) => {
+                                if tx.send(Msg::Live(subscription)).is_err() {
+                                    // The window is gone; dropping it aborts the task.
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Msg::Failed(format!("live updates: {e}")));
+                            }
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+                Msg::Live(subscription) => {
+                    self.realtime = Some(subscription);
+                    self.status = Some("live".into());
                 }
                 Msg::SignedIn {
                     username,
@@ -929,6 +966,35 @@ impl eframe::App for HiveApp {
                     self.status = Some("error".into());
                 }
             }
+        }
+
+        // Live rows: a row for the open channel means the log has changed, so
+        // refetch it (an edit or a reaction needs the whole fold, not one new item).
+        if let Some(subscription) = self.realtime.as_mut() {
+            while let Ok(event) = subscription.events.try_recv() {
+                match event {
+                    hive_core::realtime::RealtimeEvent::Row(row) => {
+                        if self
+                            .current
+                            .as_ref()
+                            .is_some_and(|channel| channel.room == row.room)
+                        {
+                            self.live_dirty = true;
+                        }
+                    }
+                    hive_core::realtime::RealtimeEvent::Joined => {
+                        self.status = Some("live".into());
+                    }
+                    hive_core::realtime::RealtimeEvent::Error(e) => {
+                        self.status = Some(format!("live: {e}"));
+                    }
+                }
+            }
+        }
+
+        if self.live_dirty && !self.busy {
+            self.live_dirty = false;
+            self.reload_current();
         }
 
         if self.screen == Screen::Land {

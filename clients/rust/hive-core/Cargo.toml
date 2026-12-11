@@ -19,6 +19,8 @@ hex = { workspace = true }
 p256 = { workspace = true }
 pbkdf2 = { workspace = true }
 flate2 = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]

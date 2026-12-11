@@ -31,6 +31,7 @@ pub mod keys;
 pub mod layer;
 pub mod model;
 pub mod protect;
+pub mod realtime;
 pub mod rest;
 pub mod session;
 pub mod settings;

@@ -32,6 +32,9 @@ p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "arithmetic"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 # deflate-raw for long rows: same format as the browser's CompressionStream.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Realtime. native-tls again, for the same reason as reqwest: no C toolchain here.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rand = "0.8"
 
 [profile.release]
