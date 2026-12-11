@@ -1,0 +1,229 @@
+pub async fn rotate(
+    rest: &Rest,
+    server: &ServerSecret,
+    identity: &Identity,
+    ring: &KeyRing,
+    members: &[(String, Vec<u8>)],
+    exclude: &[String],
+    journal_path: Option<&std::path::Path>,
+) -> Result<u32> {
+    let cur0 = ring.current;
+    let e = cur0 + 1;
+
+    if cur0 >= 1 && !ring.has(cur0) {
+        return Err(Error::Unsupported(
+            "You don't have the current server key.".into(),
+        ));
+    }
+
+    // Authorisation: the manage token for the current version, else the owner token.
+    // A repair can follow a rotation whose manage token changed with it, which is why
+    // both are tried in turn (upstream does the same).
+    let auths: Vec<String> = [ring.manage.get(&cur0).cloned(), ring.owner.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    if auths.is_empty() {
+        return Err(Error::Unsupported(
+            "no manage or owner token for this server: this device cannot rotate its key".into(),
+        ));
+    }
+
+    // The database's key counter. When it is ahead of the newest key event, a key
+    // change never finished (its author closed between the database and the key
+    // event): nobody got that key, the database refuses every post, and this rotation
+    // has to go past it rather than collide with it (upstream `orphanedRotation`).
+    let exp = ring.db_epoch.max(ring.current);
+    let mut pe = exp + 1;
+
+    if let Ok(info) = rest.server_info(&server.keys.pid).await {
+        if info.epoch > exp {
+            // A key event can lag the database by a moment, so look twice.
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            if let Ok(again) = rest.server_info(&server.keys.pid).await {
+                if again.epoch > exp {
+                    pe = again.epoch + 1;
+                }
+            }
+        }
+    }
+
+    let new_key = random_key()?;
+    let new_key_b64 = b64u(&new_key);
+    let write_token = hkdf_hex(&new_key, "hive/write/v2");
+    let new_manage = random_token()?;
+
+    // The previous key sealed under the new one, so a member who joins later can walk
+    // back through the chain (`hive/prev`). Only from the second version, and only
+    // when this device actually holds the previous key.
+    let prev = if e >= 2 && ring.has(cur0) {
+        let prev_aad = format!("hive/prev|{}|{}", server.id(), e);
+        let old = b64u(ring.key(cur0).expect("checked above"));
+        Some(crate::crypto::seal(
+            &new_key,
+            &prev_aad,
+            &serde_json::to_vec(&json!({ "k": old }))?,
+            false,
+        )?)
+    } else {
+        None
+    };
+
+    let recipients = reachable(members, identity, exclude);
+    let wraps = wrap_for(
+        server,
+        identity,
+        &recipients,
+        e,
+        &new_key_b64,
+        &identity.uid(),
+        Some(&new_manage),
+        None,
+    )?;
+
+    let mut obj = Map::new();
+    obj.insert("k".into(), json!("keys"));
+    obj.insert("e".into(), json!(e));
+    obj.insert("rot".into(), json!(true));
+    obj.insert("epk".into(), json!(wraps.epk));
+    obj.insert("w".into(), Value::Array(wraps.w));
+    obj.insert("kid".into(), json!(key_id(&new_key_b64)));
+
+    if let Some(prev) = prev {
+        obj.insert("prev".into(), json!({ "iv": prev.iv, "ct": prev.ct }));
+    }
+
+    // The database counter only appears when it differs from the key version.
+    if pe != e {
+        obj.insert("de".into(), json!(pe));
+    }
+
+    let event = new_key_event(
+        &server.keys.kx,
+        server.id(),
+        identity,
+        server.meta_room(),
+        obj,
+        chrono::Utc::now().timestamp_millis(),
+    )?;
+
+    // Journal the sealed event and its key *before* touching the database. If this
+    // process dies after the rotate, the next launch posts this exact event.
+    if let Some(path) = journal_path {
+        crate::journal::save(
+            path,
+            &crate::journal::PendingRotation {
+                pid: server.keys.pid.clone(),
+                epoch: e,
+                db_epoch: pe,
+                key_b64: new_key_b64.clone(),
+                iv: event.iv.clone(),
+                ct: event.ct.clone(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        )?;
+    }
+
+    let mut last_error = None;
+    let mut rotated = false;
+
+    for auth in &auths {
+        let result = rest
+            .rpc(
+                "hive_server_rotate",
+                &json!({
+                    "p_server": server.keys.pid,
+                    "p_auth": auth,
+                    "p_epoch": pe,
+                    "p_write_hash": token_hash(&write_token),
+                    "p_manage_hash": token_hash(&new_manage),
+                }),
+            )
+            .await;
+
+        match result {
+            Ok(_) => {
+                rotated = true;
+                break;
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+
+    if !rotated {
+        // The database did not move, so there is nothing to repair: drop the journal.
+        if let Some(path) = journal_path {
+            crate::journal::clear(path);
+        }
+        return Err(last_error.unwrap_or_else(|| {
+            Error::Unsupported("the server refused the key change".into())
+        }));
+    }
+
+    // The database is on the new counter. If this post fails the journal stays, so the
+    // key can be delivered on the next launch instead of being lost with the process.
+    rest.insert(server.id(), server.meta_room(), &event.iv, &event.ct)
+        .await
+        .map_err(|err| {
+            Error::Unsupported(format!(
+                "the server's key was changed but its key event could not be posted ({err}). \
+                 Restart Hive Lite to finish the change."
+            ))
+        })?;
+
+    if let Some(path) = journal_path {
+        crate::journal::clear(path);
+    }
+
+    Ok(e)
+}
+
+/// Finish a rotation this device started but did not confirm.
+///
+/// Called after a server loads. Returns the key version that was delivered, if any.
+pub async fn resume_pending(
+    rest: &Rest,
+    state: &ServerState,
+    path: &std::path::Path,
+) -> Result<Option<u32>> {
+    let Some(pending) = crate::journal::load(path) else {
+        return Ok(None);
+    };
+
+    if pending.pid != state.secret.keys.pid {
+        return Ok(None);
+    }
+
+    // Already absorbed (the event was posted before the crash): nothing to do.
+    if state.ring.has(pending.epoch) {
+        crate::journal::clear(path);
+        return Ok(None);
+    }
+
+    // The database must actually be on the counter this rotation asked for, or the
+    // rotate never landed and the journal is stale.
+    let info = rest.server_info(&state.secret.keys.pid).await?;
+    if info.epoch < pending.db_epoch {
+        crate::journal::clear(path);
+        return Ok(None);
+    }
+
+    let token = crate::journal::write_token_for(&pending)?;
+
+    rest.rpc(
+        "hive_post",
+        &json!({
+            "p_server": state.secret.keys.pid,
+            "p_room": state.secret.meta_room(),
+            "p_iv": pending.iv,
+            "p_ct": pending.ct,
+            "p_token": token,
+        }),
+    )
+    .await?;
+
+    crate::journal::clear(path);
+    Ok(Some(pending.epoch))
+}
+
