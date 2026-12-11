@@ -281,6 +281,11 @@ struct HiveApp {
     /// only possible when this device holds that key.
     current_keyed: bool,
     messages: Vec<Shown>,
+    /// Who is online right now (presence projection) and who is typing.
+    online: Vec<hive_core::live::Presence>,
+    typing: std::collections::BTreeMap<String, (String, String, i64)>,
+    last_typing_sent: i64,
+
     /// Unread counts and mention counts per channel id, for the open server.
     unread: std::collections::BTreeMap<String, usize>,
     mentions: std::collections::BTreeMap<String, usize>,
@@ -436,6 +441,9 @@ impl HiveApp {
             current_keyed: false,
             messages: Vec::new(),
             log: hive_core::actions::ChannelLog::new(),
+            online: Vec::new(),
+            typing: std::collections::BTreeMap::new(),
+            last_typing_sent: 0,
             unread: std::collections::BTreeMap::new(),
             mentions: std::collections::BTreeMap::new(),
             invite: None,
@@ -1807,8 +1815,10 @@ impl eframe::App for HiveApp {
                     let config = self.config.clone();
                     let tx = self.tx.clone();
                     let ctx = self.egui_ctx.clone();
+                    let presence_key = self.identity.uid();
                     self.runtime.spawn(async move {
-                        match hive_core::realtime::subscribe(config, server_ids).await {
+                        let presence_key = presence_key;
+                        match hive_core::realtime::subscribe(config, server_ids, presence_key).await {
                             Ok(subscription) => {
                                 if tx.send(Msg::Live(subscription)).is_err() {
                                     // The window is gone; dropping it aborts the task.
@@ -1945,19 +1955,51 @@ impl eframe::App for HiveApp {
             // Collect first: applying a row needs `&mut self`, which the borrow of
             // the subscription would otherwise forbid.
             let mut incoming: Vec<Row> = Vec::new();
-            let mut meta_changed = false;
+            let mut joined = false;
+            let mut presence_state: Option<Vec<hive_core::realtime::LiveMeta>> = None;
+            let mut presence_joined: Vec<hive_core::realtime::LiveMeta> = Vec::new();
+            let mut presence_left: Vec<String> = Vec::new();
+            let mut typings: Vec<(String, String)> = Vec::new();
 
             while let Ok(event) = subscription.events.try_recv() {
+                use hive_core::realtime::RealtimeEvent;
+
                 match event {
-                    hive_core::realtime::RealtimeEvent::Row(row) => incoming.push(row),
-                    hive_core::realtime::RealtimeEvent::Joined => {
-                        self.status = Some("live".into());
+                    RealtimeEvent::Row(row) => incoming.push(row),
+                    RealtimeEvent::Joined => joined = true,
+                    RealtimeEvent::PresenceState(list) => presence_state = Some(list),
+                    RealtimeEvent::PresenceDiff { joined: j, left } => {
+                        presence_joined.extend(j);
+                        presence_left.extend(left);
                     }
-                    hive_core::realtime::RealtimeEvent::Error(e) => {
+                    RealtimeEvent::Typing { iv, ct } => typings.push((iv, ct)),
+                    RealtimeEvent::Error(e) => {
                         self.status = Some(format!("live: {e}"));
                     }
                 }
             }
+
+            if joined {
+                self.status = Some("live".into());
+                self.announce_presence();
+            }
+
+            if let Some(list) = presence_state {
+                self.absorb_presence(list);
+            }
+
+            if !presence_joined.is_empty() || !presence_left.is_empty() {
+                for key in &presence_left {
+                    self.online.retain(|person| &person.uid != key);
+                }
+                self.absorb_presence(presence_joined);
+            }
+
+            for (iv, ct) in typings {
+                self.absorb_typing(&iv, &ct);
+            }
+
+            let mut meta_changed = false;
 
             for row in incoming {
                 // A key event in the settings room changes what this device can read:
@@ -1977,6 +2019,11 @@ impl eframe::App for HiveApp {
             if meta_changed && !self.busy {
                 self.load_server();
             }
+        }
+
+        if !self.typing.is_empty() {
+            self.egui_ctx
+                .request_repaint_after(std::time::Duration::from_millis(500));
         }
 
         if self.live_dirty && !self.busy {
@@ -2005,6 +2052,114 @@ impl eframe::App for HiveApp {
 }
 
 impl HiveApp {
+    /// Announce this device's presence on the open server's socket.
+    fn announce_presence(&mut self) {
+        let (Some(state), Some(subscription)) = (self.server.as_ref(), self.realtime.as_ref())
+        else {
+            return;
+        };
+
+        let name = self
+            .account_name
+            .clone()
+            .unwrap_or_else(|| "Hive Lite".to_string());
+
+        if let Ok(sealed) =
+            hive_core::live::seal_presence(state, &self.identity, &name, chrono::Utc::now().timestamp_millis())
+        {
+            subscription.track(&sealed.iv, &sealed.ct);
+        }
+    }
+
+    /// Merge a batch of presence metas into the online list.
+    fn absorb_presence(&mut self, metas: Vec<hive_core::realtime::LiveMeta>) {
+        let Some(state) = self.server.clone() else { return };
+        let now = chrono::Utc::now().timestamp_millis();
+
+        for meta in metas {
+            match hive_core::live::open_presence(&state, &self.identity, &meta.iv, &meta.ct, now) {
+                Ok(person) => {
+                    if let Some(existing) = self.online.iter_mut().find(|p| p.uid == person.uid) {
+                        *existing = person;
+                    } else {
+                        self.online.push(person);
+                    }
+                }
+                // Unsigned or stale presence is not shown: that is what the signature is for.
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Record a typing payload, dropping our own and anything for another channel.
+    fn absorb_typing(&mut self, iv: &str, ct: &str) {
+        let Some(state) = self.server.clone() else { return };
+
+        let Ok((uid, name, channel)) = hive_core::live::open_typing(&state, iv, ct) else {
+            return;
+        };
+
+        if uid == self.identity.uid() {
+            return;
+        }
+
+        let current = self.current.as_ref().map(|c| c.id.clone());
+        if current.as_deref() != Some(channel.as_str()) {
+            return;
+        }
+
+        let until = chrono::Utc::now().timestamp_millis() + hive_core::live::TYPING_TTL_MS;
+        self.typing.insert(uid, (name, channel, until));
+    }
+
+    /// Send a typing payload at most once every three seconds.
+    fn maybe_send_typing(&mut self) {
+        let now = chrono::Utc::now().timestamp_millis();
+        if now - self.last_typing_sent < 3_000 {
+            return;
+        }
+
+        let (Some(state), Some(subscription), Some(channel)) = (
+            self.server.as_ref(),
+            self.realtime.as_ref(),
+            self.current.as_ref(),
+        ) else {
+            return;
+        };
+
+        let name = self
+            .account_name
+            .clone()
+            .unwrap_or_else(|| "Hive Lite".to_string());
+
+        if let Ok(sealed) =
+            hive_core::live::seal_typing(state, &self.identity.uid(), &name, &channel.id)
+        {
+            subscription.typing(&sealed.iv, &sealed.ct);
+            self.last_typing_sent = now;
+        }
+    }
+
+    /// The line above the composer: who is typing in this channel.
+    fn typing_line(&self) -> Option<String> {
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let names: Vec<&str> = self
+            .typing
+            .values()
+            .filter(|(_, _, until)| *until > now)
+            .map(|(name, _, _)| name.as_str())
+            .take(3)
+            .collect();
+
+        match names.len() {
+            0 => None,
+            1 => Some(format!("{} is typing…", names[0])),
+            2 => Some(format!("{} and {} are typing…", names[0], names[1])),
+            _ => Some("Several people are typing…".to_string()),
+        }
+    }
+
     /// Apply one live row without refetching the channel.
     ///
     /// New messages append, and edits, deletes and reactions re-fold from the log

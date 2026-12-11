@@ -171,6 +171,62 @@ fn sign_object(
     Ok(Value::Object(obj))
 }
 
+/// Sign and seal a **live** payload: presence, typing, acks.
+///
+/// Live payloads are not rows. They are signed over a literal room (`"presence"`) but
+/// sealed with a different AAD (`"presence:<server id>"`), so the two strings cannot
+/// be the same one. That difference is the whole reason this function exists.
+#[allow(clippy::too_many_arguments)]
+pub fn new_live_event(
+    server_id: &str,
+    key: &[u8; crate::crypto::KEY_LEN],
+    epoch: u32,
+    identity: &Identity,
+    sign_room: &str,
+    aad: &str,
+    obj: Map<String, Value>,
+    ts_ms: i64,
+) -> Result<SealedEvent> {
+    let event = sign_object(identity, server_id, sign_room, obj, ts_ms)?;
+    let sealed = seal(key, aad, &serde_json::to_vec(&event)?, false)?;
+
+    let prefix = if epoch > 0 {
+        format!("e{epoch}:")
+    } else {
+        String::new()
+    };
+
+    Ok(SealedEvent {
+        event,
+        iv: format!("{prefix}{}", sealed.iv),
+        ct: sealed.ct,
+        zipped: false,
+    })
+}
+
+/// Seal an **unsigned** live payload (typing, acks). Nothing authenticates it beyond
+/// the server key, which is exactly the reference behaviour.
+pub fn new_unsigned_live_event(
+    key: &[u8; crate::crypto::KEY_LEN],
+    epoch: u32,
+    aad: &str,
+    value: &Value,
+) -> Result<SealedEvent> {
+    let sealed = seal(key, aad, &serde_json::to_vec(value)?, false)?;
+    let prefix = if epoch > 0 {
+        format!("e{epoch}:")
+    } else {
+        String::new()
+    };
+
+    Ok(SealedEvent {
+        event: value.clone(),
+        iv: format!("{prefix}{}", sealed.iv),
+        ct: sealed.ct,
+        zipped: false,
+    })
+}
+
 /// Seal an already-signed event, compressing only when it would not fit.
 fn seal_event(
     key: &[u8; crate::crypto::KEY_LEN],

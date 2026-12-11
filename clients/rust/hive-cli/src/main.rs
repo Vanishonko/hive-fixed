@@ -471,7 +471,9 @@ async fn main() -> anyhow::Result<()> {
                 state.secret.keys.pid.clone(),
                 state.secret.id().to_string(),
             ];
-            let mut realtime = hive_core::realtime::subscribe(supabase_config()?, ids).await?;
+            let presence_key = identity.uid();
+            let mut realtime =
+                hive_core::realtime::subscribe(supabase_config()?, ids, presence_key).await?;
 
             println!(
                 "watching #{} for {seconds}s (post something to see it arrive)",
@@ -493,6 +495,9 @@ async fn main() -> anyhow::Result<()> {
                             hive_core::realtime::RealtimeEvent::Error(e) => {
                                 println!("  error: {e}");
                             }
+                            hive_core::realtime::RealtimeEvent::PresenceState(_)
+                            | hive_core::realtime::RealtimeEvent::PresenceDiff { .. }
+                            | hive_core::realtime::RealtimeEvent::Typing { .. } => {}
                             hive_core::realtime::RealtimeEvent::Row(row) => {
                                 if row.room != channel.room {
                                     continue;
