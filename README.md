@@ -12,29 +12,42 @@ read-only reference clone and is gitignored.
 
 ## Status: working, not finished
 
-A standalone Rust client talks to the real backend and does the whole loop —
-derive keys, sign, encrypt, post, fetch, decrypt, verify:
+Two clients, one protocol, one backend:
+
+- **`hive-gui`** — 6.1 MB native egui app, no webview, no Chromium
+- **web client** — 1,648 lines of native ES modules, no build step
+
+Both derive keys, sign, encrypt, post, fetch, decrypt and verify against the real
+Supabase the upstream app uses. A server created by the Rust CLI opens in the web
+client by its invite secret:
+
+![The web client showing a server created by the Rust CLI](docs/web-client.png)
+
+The settings log replayed into a name and channel list, and the message decrypted
+and signature-verified in the browser, with nothing marked untrusted.
 
 ```
-$ hive create "first message from the rust client"
-server id  b36685b4…39841e3
-you        HCenVwNZLyyZcqIyNJhhGD
-posted     row 2073 (448 B)
+$ hive create "does the settings log work?" general
+server id  679395de1e35b05d85c27ce2e9edfd48e50471db18745deee4ecb31aca2a7840
+channel    #general  (id UvKb2VU0WR_dd5jE)
+posted     row 2128 (439 B)
+secret     hr9jd5lEMshc8yyCMPBwfqW-9WIiaLtlmYdfKr_D7pE
 
 $ hive tail <secret>
 1 row(s) in #general — oldest first, verified:
-  2026-12-11 11:37:32  HCenVwNZ  first message from the rust client
+  2026-12-11 13:06:39  Z8b9P-Cb  does the settings log work?
 ```
 
-That message was read back by the **web client's own crypto module**
-(`node tools/verify-interop.mjs <secret>`) rather than by the Rust code that
-wrote it, so correctness is cross-implementation and not self-referential.
+### Size
 
-| | |
+| | lines |
 |---|---|
-| `hive-gui.exe` | 6.1 MB, native egui, no webview |
-| `hive.exe` | 2.1 MB, CLI |
-| tests | 36 Rust + 153 JS parity checks, all pinned to fixtures from upstream's WebCrypto |
+| upstream client (`app.js` + `style.css` + `theme.js`) | 37,354 for 131 features |
+| this web client | 1,648 for the core |
+| this Rust core + clients | 2,811 (including tests) |
+
+That is not parity — it is the core only. `docs/map/features.md` says what a
+fuller build would add back and what it would cost.
 
 ### What works
 
@@ -46,27 +59,14 @@ wrote it, so correctness is cross-implementation and not self-referential.
 - Layered `iv` prefixes (`e<n>:`, `x:`, `c<v>:`)
 - **The settings log**: `{k:"server"}` and `{k:"channel"}` events, replayed the way
   `applyMeta` does, so a server created here has a name and channels
-- Read, decrypt and verify a channel; post a signed message
-
-A created server is readable by the web client's own modules end to end:
-
-```
-$ node tools/verify-interop.mjs <secret>
-settings log: 2 row(s) in the meta room
-server name: Rust test server
-channels:    #general
-
-#general (id UvKb2VU0WR_dd5jE) — 1 message(s)
-  #2128 VERIFIED  Z8b9P-CbbZJSRr1tC9RwXz  does the settings log work?
-
-1 verified, 0 failed — checked by the web client's own modules
-```
+- Read, decrypt and verify a channel; post a signed message; poll for new ones
 
 ### What is not built yet
 
 - Protected servers (rotated keys, write tokens) — only the direct-insert path
-- Realtime, presence, typing, files, replies/reactions
-- The web client's `net`/`state`/`ui` layers: today only its crypto core exists
+- Realtime websockets; the client polls with the same `since` query a reconnect
+  would use. Presence, typing, files, replies and reactions are also absent
+- Most of the 131 upstream features: see the cut list in `docs/ARCHITECTURE.md`
 
 ## Build and run
 
@@ -85,26 +85,45 @@ cargo run -p hive-gui
 `hive-gui` opens with a secret box on the left: paste a server's `#fragment`,
 and it shows that channel's messages, verifying every one.
 
+The web client needs no build step:
+
+```bash
+node tools/serve-web.mjs 8791
+# then open http://127.0.0.1:8791/#<secret>
+```
+
 ## Layout
 
 ```
-docs/map/          six maps of upstream: crypto, data model, state/render,
-                   protocol, subsystems, features
-docs/ARCHITECTURE.md  the five structural faults, the invariants, the target
-clients/web/src/core/ the browser implementation of the crypto core
+docs/map/              six maps of upstream: crypto, data model, state/render,
+                       protocol, subsystems, features
+docs/ARCHITECTURE.md   the five structural faults, the invariants, the target
+clients/web/
+  index.html           shell + CSP (no CDN, no inline script)
+  styles.css           layout and colour only
+  src/core/            b64, canon, crypto, layer, identity   (no DOM, no network)
+  src/net/             rest, protocol                        (transport only)
+  src/state/           store, replay                         (the only mutable state)
+  src/ui/              app                                   (the only DOM code)
 clients/rust/
-  hive-core/       crypto, canon, identity, layer, event, rest, model
-  hive-cli/        probe, create, tail, recent
-  hive-gui/        native egui client
-tools/             fixture generator, parity checker, interop checker
+  hive-core/           crypto, canon, identity, layer, event, settings, rest, model
+  hive-cli/            probe, create, channels, tail, recent
+  hive-gui/            native egui client
+tools/                 fixture generator, parity checks, interop check, dev server
 ```
+
+The dependency rule is one-directional: `ui -> state -> core`, with `net` feeding
+`state`. Nothing in `core` or `state` imports `ui`, which is what makes the core
+testable in Node without a browser.
 
 ## Tests
 
 ```bash
-node tools/check-crypto.mjs                 # 153 checks, JS side
-cd clients/rust && cargo test               # 36 tests, Rust side
+node tools/check-crypto.mjs                 # 153 checks, crypto + canon parity
+node tools/check-web-state.mjs              # 20 checks, settings replay + verify
+cd clients/rust && cargo test               # 40 tests, Rust side
 node tools/gen-vectors.mjs                  # regenerate fixtures from WebCrypto
+node tools/verify-interop.mjs <secret>      # replay a live server with the web modules
 ```
 
 The fixtures are the contract: they are produced by the same WebCrypto calls
