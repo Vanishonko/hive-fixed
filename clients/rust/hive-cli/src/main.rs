@@ -828,6 +828,71 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
+        "kick" | "ban" | "unban" => {
+            // Destructive: a kick/ban rotates the server key without that member.
+            if !args.iter().any(|a| a == "--yes") {
+                println!(
+                    "{} changes who can read this server from now on and cannot be undone.\n\
+                     re-run with --yes to proceed.",
+                    cmd
+                );
+                return Ok(());
+            }
+
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, cmd);
+            let target = args
+                .get(2)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: hive {cmd} <secret> <uid> [reason]"))?;
+            let reason = args.iter().skip(3).cloned().collect::<Vec<_>>().join(" ");
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+
+            let mut gov = hive_core::roles::Gov::default();
+            for row in &meta {
+                if let Ok(event) = state.open(state.secret.meta_room(), row) {
+                    gov.apply(&event);
+                }
+            }
+
+            let members = roster_pairs(&meta, &state);
+
+            let action = match cmd.as_str() {
+                "kick" => hive_core::moderation::Action::Kick,
+                "ban" => hive_core::moderation::Action::Ban,
+                _ => hive_core::moderation::Action::Unban,
+            };
+
+            let version = hive_core::moderation::moderate(
+                &rest,
+                &state,
+                &identity,
+                &gov,
+                &target,
+                action,
+                if reason.trim().is_empty() {
+                    None
+                } else {
+                    Some(reason.trim())
+                },
+                &members,
+                Some(&journal_path()),
+            )
+            .await?;
+
+            let name = hive_core::chankeys::roster(&meta, &state)
+                .into_iter()
+                .find(|member| member.uid == target)
+                .map(|member| member.name)
+                .unwrap_or_else(|| target.clone());
+
+            println!("{}", hive_core::moderation::describe(action, &name, version));
+        }
+
         "say" => {
             let rest = api()?;
             let fragment = secret_arg(&args, 1, "say");

@@ -216,6 +216,8 @@ enum Msg {
         keyed: bool,
         unread: std::collections::BTreeMap<String, usize>,
         mentions: std::collections::BTreeMap<String, usize>,
+        roster: Vec<hive_core::chankeys::Member>,
+        gov: Box<hive_core::roles::Gov>,
     },
     Rows {
         rows: Vec<Shown>,
@@ -289,6 +291,12 @@ struct HiveApp {
     online: Vec<hive_core::live::Presence>,
     typing: std::collections::BTreeMap<String, (String, String, i64)>,
     last_typing_sent: i64,
+
+    /// Roster and governance for the open server, for the member panel and for
+    /// permission checks.
+    roster: Vec<hive_core::chankeys::Member>,
+    gov: hive_core::roles::Gov,
+    members_open: bool,
 
     /// Unread counts and mention counts per channel id, for the open server.
     unread: std::collections::BTreeMap<String, usize>,
@@ -445,6 +453,9 @@ impl HiveApp {
             current_keyed: false,
             messages: Vec::new(),
             log: hive_core::actions::ChannelLog::new(),
+            roster: Vec::new(),
+            gov: hive_core::roles::Gov::default(),
+            members_open: false,
             online: Vec::new(),
             typing: std::collections::BTreeMap::new(),
             last_typing_sent: 0,
@@ -1112,12 +1123,21 @@ impl HiveApp {
                     unread.insert(channel.id.clone(), count);
                     mentions.insert(channel.id.clone(), mention);
                 }
-                Ok::<_, hive_core::Error>((state, name, channels, messages, log, keyed, unread, mentions))
+                let roster = hive_core::chankeys::roster(&meta, &state);
+
+                let mut gov = hive_core::roles::Gov::default();
+                for row in &meta {
+                    if let Ok(event) = state.open(state.secret.meta_room(), row) {
+                        gov.apply(&event);
+                    }
+                }
+
+                Ok::<_, hive_core::Error>((state, name, channels, messages, log, keyed, unread, mentions, roster, gov))
             }
             .await;
 
             let msg = match result {
-                Ok((state, name, channels, messages, log, keyed, unread, mentions)) => Msg::Loaded {
+                Ok((state, name, channels, messages, log, keyed, unread, mentions, roster, gov)) => Msg::Loaded {
                     state,
                     name,
                     channels,
@@ -1126,6 +1146,8 @@ impl HiveApp {
                     keyed,
                     unread,
                     mentions,
+                    roster,
+                    gov: Box::new(gov),
                 },
                 Err(e) => Msg::Failed(e.to_string()),
             };
@@ -1785,9 +1807,13 @@ impl eframe::App for HiveApp {
                     keyed,
                     unread,
                     mentions,
+                    roster,
+                    gov,
                 } => {
                     self.unread = unread;
                     self.mentions = mentions;
+                    self.roster = roster;
+                    self.gov = *gov;
                     // A secret that opens nothing is not a server screen: say so and
                     // stay on the landing page rather than showing an empty shell.
                     if channels.is_empty() {
@@ -2377,6 +2403,170 @@ impl HiveApp {
             let _ = tx.send(match result {
                 Ok(path) => Msg::Failed(format!("saved to {path}")),
                 Err(e) => Msg::Failed(format!("download failed: {e}")),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Roster panel with moderation actions, when the member list is open.
+    fn members_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("members")
+            .default_size(212.0)
+            .resizable(true)
+            .frame(egui::Frame::NONE.fill(self.palette.bg2))
+            .show(ui, |ui| {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("MEMBERS")
+                            .size(11.0)
+                            .strong()
+                            .color(self.palette.muted),
+                    );
+                });
+                ui.add_space(8.0);
+
+                let me = self.identity.uid();
+                let now = chrono::Utc::now().timestamp_millis();
+                let my_perms = self.gov.perms(&me, now);
+                let can_kick = my_perms & hive_core::roles::bit::KICK != 0;
+                let can_ban = my_perms & hive_core::roles::bit::BAN != 0;
+
+                let mut action: Option<(String, hive_core::moderation::Action)> = None;
+
+                for member in self.roster.clone() {
+                    let online = self.online.iter().any(|person| person.uid == member.uid);
+                    let is_me = member.uid == me;
+                    let is_owner = self.gov.owner.as_deref() == Some(member.uid.as_str());
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(7.0, 7.0),
+                            egui::Sense::hover(),
+                        );
+
+                        let dot = if online {
+                            self.palette.good
+                        } else {
+                            self.palette.muted.gamma_multiply(0.45)
+                        };
+                        ui.painter().circle_filled(rect.center(), 3.0, dot);
+
+                        let name = if member.name.is_empty() {
+                            short(&member.uid, 8)
+                        } else {
+                            member.name.clone()
+                        };
+
+                        ui.label(
+                            RichText::new(name)
+                                .size(13.0)
+                                .color(if online {
+                                    self.palette.text
+                                } else {
+                                    self.palette.muted
+                                }),
+                        )
+                        .on_hover_text(&member.uid);
+
+                        if is_me {
+                            ui.label(
+                                RichText::new("(you)")
+                                    .size(10.5)
+                                    .color(self.palette.muted),
+                            );
+                        }
+
+                        let can_touch =
+                            (can_kick || can_ban) && !is_me && !is_owner && !member.bot;
+
+                        if can_touch {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.menu_button("⋯", |ui| {
+                                        if can_kick
+                                            && ui.button("Kick").clicked()
+                                        {
+                                            action = Some((
+                                                member.uid.clone(),
+                                                hive_core::moderation::Action::Kick,
+                                            ));
+                                        }
+                                        if can_ban
+                                            && ui.button("Ban").clicked()
+                                        {
+                                            action = Some((
+                                                member.uid.clone(),
+                                                hive_core::moderation::Action::Ban,
+                                            ));
+                                        }
+                                    });
+                                },
+                            );
+                        }
+                    });
+
+                    ui.add_space(2.0);
+                }
+
+                if let Some((target, action)) = action {
+                    self.moderate_member(target, action);
+                }
+            });
+    }
+
+    /// Kick or ban a member: governance row, then a key rotation without them.
+    fn moderate_member(
+        &mut self,
+        target: String,
+        action: hive_core::moderation::Action,
+    ) {
+        let Some(state) = self.server.clone() else {
+            return;
+        };
+
+        let gov = self.gov.clone();
+        let members: Vec<(String, Vec<u8>)> = self
+            .roster
+            .iter()
+            .filter_map(|member| member.ek.clone().map(|ek| (member.uid.clone(), ek)))
+            .collect();
+
+        self.busy = true;
+        self.error = None;
+        self.status = Some(format!("{action:?}…"));
+
+        let identity = self.identity.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let config = self.config.clone();
+
+        self.runtime.spawn(async move {
+            let result = async {
+                let rest = Rest::new(config)?;
+
+                hive_core::moderation::moderate(
+                    &rest,
+                    &state,
+                    &identity,
+                    &gov,
+                    &target,
+                    action,
+                    None,
+                    &members,
+                    Some(&pending_rotation_path()),
+                )
+                .await
+            }
+            .await;
+
+            let _ = tx.send(match result {
+                Ok(_) => Msg::Wrote,
+                Err(e) => Msg::Failed(format!("moderation: {e}")),
             });
             ctx.request_repaint();
         });
@@ -3487,7 +3677,11 @@ impl HiveApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     ui.add_space(12.0);
 
-                    if mine && icon_button(ui, &self.palette, "✕", "delete").clicked() {
+                    let can_manage = self.gov.perms(&self.identity.uid(), chrono::Utc::now().timestamp_millis())
+                        & hive_core::roles::bit::MANAGE_MESSAGES
+                        != 0;
+
+                    if (mine || can_manage) && icon_button(ui, &self.palette, "✕", "delete").clicked() {
                         actions.push(UiAction::Delete(m.id));
                     }
                     if mine && icon_button(ui, &self.palette, "✎", "edit").clicked() {
@@ -3622,6 +3816,10 @@ impl HiveApp {
         let narrow = ui.available_width() < 820.0;
 
         self.rail(ui);
+
+        if self.members_open {
+            self.members_panel(ui);
+        }
 
         if !narrow || self.side_open {
             self.channel_sidebar(ui);

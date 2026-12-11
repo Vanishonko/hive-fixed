@@ -32,6 +32,7 @@ pub mod invite;
 pub mod journal;
 pub mod keys;
 pub mod layer;
+pub mod moderation;
 pub mod live;
 pub mod model;
 pub mod protect;
