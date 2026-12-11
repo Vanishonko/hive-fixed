@@ -450,70 +450,111 @@ impl HiveApp {
                 let version = account::kdf_version(&rest, &creds.username)
                     .await
                     .map_err(|e| step("checking the account", e))?;
-                if version != 2 {
-                    return Err(hive_core::Error::Unsupported(format!(
-                        "this account uses the old kdf (version {version}); signing in with a \
-                         raw password is not supported yet"
-                    )));
-                }
 
-                let session = account::login(&rest, &creds)
-                    .await
-                    .map_err(|e| step("signing in (username must exist; 3-24 chars, a-z 0-9 . _ -)", e))?;
-
-                let record_value = account_store::get_data(&rest, &session.token, "vault")
-                    .await
-                    .map_err(|e| step("reading the vault", e))?
-                    .ok_or_else(|| {
-                        hive_core::Error::Crypto(
-                            "this account has no vault record stored".into(),
+                // `vault_key` unlocks the identity and the server list;
+                // `recovery` is Some when this sign-in had to upgrade a legacy account.
+                let (session, vault_key, recovery) = if version == 2 {
+                    let session = account::login(&rest, &creds).await.map_err(|e| {
+                        step(
+                            "signing in (username must exist; 3-24 chars, a-z 0-9 . _ -)",
+                            e,
                         )
                     })?;
-                let record: account::VaultRecord =
-                    serde_json::from_value(record_value).map_err(|e| {
-                        hive_core::Error::Crypto(format!("vault record is malformed: {e}"))
-                    })?;
 
-                let vault_key =
-                    account::unwrap_vault(&record, &creds.vault_key, account::VaultHalf::Password)
+                    let record_value = account_store::get_data(&rest, &session.token, "vault")
+                        .await
+                        .map_err(|e| step("reading the vault", e))?
                         .ok_or_else(|| {
                             hive_core::Error::Crypto(
-                                "opening the vault: that password does not fit it".into(),
+                                "this account has no vault record stored".into(),
                             )
                         })?;
+                    let record: account::VaultRecord =
+                        serde_json::from_value(record_value).map_err(|e| {
+                            hive_core::Error::Crypto(format!("vault record is malformed: {e}"))
+                        })?;
 
-                let identity = match account_store::load_identity(
-                    &rest,
-                    &session.token,
-                    &vault_key,
-                )
-                .await
-                .map_err(|e| step("restoring the identity", e))?
-                {
-                    Some(id) => id,
+                    let vault_key = account::unwrap_vault(
+                        &record,
+                        &creds.vault_key,
+                        account::VaultHalf::Password,
+                    )
+                    .ok_or_else(|| {
+                        hive_core::Error::Crypto(
+                            "opening the vault: that password does not fit it".into(),
+                        )
+                    })?;
+
+                    (session, vault_key, None)
+                } else {
+                    // A legacy account: the server still holds bcrypt(password), so the
+                    // raw password signs in once, and the account is upgraded to the
+                    // current scheme before anything else happens.
+                    let session = account::login_v1(&rest, &username, &password)
+                        .await
+                        .map_err(|e| step("signing in to an old account", e))?;
+
+                    let vault_key = account::new_vault_key();
+                    let new_recovery = account::new_recovery_code();
+                    let rc = account::derive_recovery(&session.username, &new_recovery)?;
+                    let record =
+                        account::wrap_vault(&vault_key, &creds.vault_key, &rc.vault_key)?;
+
+                    account::upgrade_kdf(
+                        &rest,
+                        &session.token,
+                        &password,
+                        &creds.auth_hex,
+                        &rc.auth_hex,
+                        &record,
+                    )
+                    .await
+                    .map_err(|e| step("upgrading this account to the new sign-in", e))?;
+
+                    (session, vault_key, Some(new_recovery))
+                };
+
+                let stored = account_store::load_identity(&rest, &session.token, &vault_key)
+                    .await
+                    .map_err(|e| step("restoring the identity", e))?;
+
+                let identity = match &stored {
+                    Some(id) => id.clone(),
                     None => identity_store::load_or_create(&identity_store::default_path()),
                 };
 
+                // Put the identity in the vault the first time, so another machine can
+                // restore it instead of starting as a stranger.
+                if stored.is_none() {
+                    account_store::save_identity(&rest, &session.token, &vault_key, &identity)
+                        .await
+                        .map_err(|e| step("saving the identity to the vault", e))?;
+                }
+
                 // The server list is the other half of "signing in": without it the
                 // account opens and looks empty.
-                let servers = account_store::load_servers(&rest, &session.token, &vault_key)
+                let mut servers = account_store::load_servers(&rest, &session.token, &vault_key)
                     .await
                     .map_err(|e| step("reading the server list", e))?
                     .unwrap_or_default();
 
+                if servers.is_empty() {
+                    servers = load_known_servers();
+                }
+
                 identity_store::save(&identity_store::default_path(), &identity).ok();
                 let _ = identity_store::save_session(&session.token);
 
-                Ok::<_, hive_core::Error>((session.username, identity, servers))
+                Ok::<_, hive_core::Error>((session.username, identity, servers, recovery))
             }
             .await;
 
             let msg = match result {
-                Ok((username, identity, servers)) => Msg::SignedIn {
+                Ok((username, identity, servers, recovery)) => Msg::SignedIn {
                     username,
                     identity,
                     servers,
-                    recovery: None,
+                    recovery,
                 },
                 Err(e) => Msg::Failed(e.to_string()),
             };

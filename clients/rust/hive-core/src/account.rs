@@ -526,6 +526,63 @@ pub async fn login(rest: &Rest, password: &Credentials) -> Result<AccountSession
     parse_session(&reply)
 }
 
+/// Sign in to a legacy (`kdf = 1`) account with the raw password.
+///
+/// Old accounts hash `bcrypt(password)` server-side, so the server wants the typed
+/// password itself; there is no PBKDF2 and no vault yet. This is the only time the
+/// password goes over the wire, and it goes over TLS to the same server that
+/// already stores the bcrypt hash.
+pub async fn login_v1(
+    rest: &Rest,
+    raw_username: &str,
+    raw_password: &str,
+) -> Result<AccountSession> {
+    let username = validate_username(raw_username)?;
+    let reply = rpc(
+        rest,
+        "hive_login",
+        &json!({
+            "p_username": username,
+            "p_password": raw_password,
+        }),
+    )
+    .await?;
+    parse_session(&reply)
+}
+
+/// Upgrade a legacy account to the current sign-in (`kdf = 2`).
+///
+/// Replaces both bcrypt hashes with the new-derived `auth` values and stores the
+/// freshly built vault. After this the old recovery code stops working and the new
+/// one is the only way back in, which is why the caller must show it once.
+pub async fn upgrade_kdf(
+    rest: &Rest,
+    token: &str,
+    old_password: &str,
+    auth_hex: &str,
+    rc_auth_hex: &str,
+    record: &VaultRecord,
+) -> Result<()> {
+    let reply = rpc(
+        rest,
+        "hive_upgrade_kdf",
+        &json!({
+            "p_token": token,
+            "p_old_password": old_password,
+            "p_auth": auth_hex,
+            "p_rc_auth": rc_auth_hex,
+            "p_vault": serde_json::to_value(record)?,
+        }),
+    )
+    .await?;
+
+    if let Some(message) = rpc_error(&reply) {
+        return Err(rejected(message));
+    }
+
+    Ok(())
+}
+
 /// Who is this session? `hive_whoami` (§2.3).
 ///
 /// `None` means the token is expired or unknown — boot treats that as "signed
