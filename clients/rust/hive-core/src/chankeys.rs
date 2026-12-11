@@ -331,12 +331,12 @@ fn granted_this_run() -> &'static std::sync::Mutex<std::collections::HashSet<Str
 /// Returns how many members were addressed. Refuses (returns 0) when this device has
 /// no key for the channel, when the channel is restricted in ways this client cannot
 /// evaluate, or when it has already granted this channel during this run.
-pub async fn auto_grant(
+pub async fn grant_to(
     rest: &crate::rest::Rest,
     state: &ServerState,
     identity: &Identity,
     channel_id: &str,
-    members: &[Member],
+    recipients: &[(String, Vec<u8>)],
 ) -> Result<usize> {
     let Some((version, key)) = state.ring.channel_current(channel_id) else {
         return Ok(0);
@@ -352,12 +352,6 @@ pub async fn auto_grant(
         }
     }
 
-    let recipients: Vec<(String, Vec<u8>)> = members
-        .iter()
-        .filter(|m| m.addressable() && m.uid != identity.uid())
-        .filter_map(|m| m.ek.clone().map(|ek| (m.uid.clone(), ek)))
-        .collect();
-
     if recipients.is_empty() {
         return Ok(0);
     }
@@ -369,7 +363,7 @@ pub async fn auto_grant(
         channel_id,
         version,
         &key,
-        &recipients,
+        recipients,
         chrono::Utc::now().timestamp_millis(),
     )?;
 
@@ -380,6 +374,23 @@ pub async fn auto_grant(
     Ok(recipients.len())
 }
 
+/// Who may receive a channel's key, according to the server's governance.
+///
+/// A member only gets it if they are allowed to see the channel: a key handed to
+/// someone who cannot see it is a privacy leak that cannot be undone.
+pub fn visible_recipients(
+    members: &[Member],
+    gov: &crate::roles::Gov,
+    channel_id: &str,
+    now_ms: i64,
+) -> Vec<(String, Vec<u8>)> {
+    members
+        .iter()
+        .filter(|member| member.addressable())
+        .filter(|member| gov.can_see(&member.uid, channel_id, now_ms))
+        .filter_map(|member| member.ek.clone().map(|ek| (member.uid.clone(), ek)))
+        .collect()
+}
 /// The raw bytes of a channel key, if this device holds that version.
 pub fn local_key(state: &ServerState, channel_id: &str, version: u32) -> Option<[u8; 32]> {
     state.ring.channel_key(channel_id, version).copied()

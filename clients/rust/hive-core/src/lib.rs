@@ -37,6 +37,7 @@ pub mod model;
 pub mod protect;
 pub mod realtime;
 pub mod rest;
+pub mod roles;
 pub mod session;
 pub mod settings;
 

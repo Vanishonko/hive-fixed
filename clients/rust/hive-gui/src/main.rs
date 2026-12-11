@@ -1023,19 +1023,37 @@ impl HiveApp {
                 if state.is_protected() {
                     let members = hive_core::chankeys::roster(&meta, &state);
 
-                    for channel in &channels {
-                        if state.ring.channel_current(&channel.id).is_some()
-                            && !hive_core::chankeys::is_restricted(&meta, &state, &channel.id)
-                        {
-                            let _ = hive_core::chankeys::auto_grant(
-                                &rest,
-                                &state,
-                                &identity,
-                                &channel.id,
-                                &members,
-                            )
-                            .await;
+                    // Governance decides who may see a channel, and therefore who may
+                    // receive its key. Built from the same log the channels came from.
+                    let mut gov = hive_core::roles::Gov::default();
+                    for row in &meta {
+                        if let Ok(event) = state.open(state.secret.meta_room(), row) {
+                            gov.apply(&event);
                         }
+                    }
+
+                    let now = chrono::Utc::now().timestamp_millis();
+
+                    for channel in &channels {
+                        if state.ring.channel_current(&channel.id).is_none() {
+                            continue;
+                        }
+
+                        let recipients = hive_core::chankeys::visible_recipients(
+                            &members,
+                            &gov,
+                            &channel.id,
+                            now,
+                        );
+
+                        let _ = hive_core::chankeys::grant_to(
+                            &rest,
+                            &state,
+                            &identity,
+                            &channel.id,
+                            &recipients,
+                        )
+                        .await;
                     }
                 }
 
