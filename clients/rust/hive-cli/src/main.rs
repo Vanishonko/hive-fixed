@@ -58,6 +58,24 @@ fn api() -> anyhow::Result<Rest> {
     Ok(Rest::new(SupabaseConfig::from_env()?)?)
 }
 
+/// Resolve a channel by name or id in a server's settings log.
+async fn channel_for(
+    rest: &Rest,
+    state: &ServerState,
+    selector: &str,
+) -> anyhow::Result<Channel> {
+    let meta = rest.oldest(state.secret.meta_room(), 500).await?;
+    let channels = settings::channels_from_log_with(&state.secret, &meta, |row| {
+        state.open(state.secret.meta_room(), row)
+    })?;
+
+    let wanted = selector.trim_start_matches('#').to_lowercase();
+    channels
+        .into_iter()
+        .find(|c| c.id == selector || c.name.to_lowercase() == wanted)
+        .ok_or_else(|| anyhow::anyhow!("no channel called {selector:?} in this server"))
+}
+
 fn limit_arg(raw: Option<&String>, fallback: u32) -> u32 {    match raw {
         None => fallback,
         Some(v) => v.parse::<u32>().unwrap_or_else(|_| {
@@ -223,6 +241,104 @@ async fn main() -> anyhow::Result<()> {
                 state.profile_event(&identity, &name, chrono::Utc::now().timestamp_millis())?;
             let row = state.post(&rest, state.secret.meta_room(), &event).await?;
             println!("roster updated: {name} (row {})", row.id);
+        }
+
+        "log" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, "log");
+            let selector = args.get(2).cloned().unwrap_or_else(|| "general".into());
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let channel = channel_for(&rest, &state, &selector).await?;
+
+            let mut rows = rest.recent(&channel.room, 200).await?;
+            rows.reverse();
+
+            let mut log = hive_core::actions::ChannelLog::new();
+            for row in &rows {
+                match state.open_in(Some(&channel.id), &channel.room, row) {
+                    Ok(event) => {
+                        match hive_core::event::verify_event(
+                            &event,
+                            state.secret.id(),
+                            &channel.room,
+                            row.created_at,
+                        ) {
+                            Ok(verified) => {
+                                log.apply(row.id, row.created_at, &event, &verified.uid)
+                            }
+                            Err(e) => println!("  #{:<5} [not verified: {e}]", row.id),
+                        }
+                    }
+                    Err(e) => println!("  #{:<5} [unreadable: {e}]", row.id),
+                }
+            }
+
+            println!("#{} — {} message(s)", channel.name, log.messages().len());
+            for message in log.messages() {
+                let edited = if message.edited_at.is_some() {
+                    " (edited)"
+                } else {
+                    ""
+                };
+                let reply = match message.reply_to {
+                    Some(target) => format!(" ↩#{target}"),
+                    None => String::new(),
+                };
+                println!(
+                    "  #{:<5} {} {:<8}{reply}{edited}  {}",
+                    message.id,
+                    message.at.format("%H:%M:%S"),
+                    &message.uid[..message.uid.len().min(8)],
+                    message.text
+                );
+                if !message.reactions.is_empty() {
+                    let parts: Vec<String> = message
+                        .reactions
+                        .iter()
+                        .map(|r| format!("{} ×{}", r.emoji, r.by.len()))
+                        .collect();
+                    println!("         reactions: {}", parts.join("  "));
+                }
+            }
+        }
+
+        "react" | "edit" | "del" => {
+            let rest = api()?;
+            let fragment = secret_arg(&args, 1, cmd);
+            let selector = args.get(2).cloned().unwrap_or_else(|| "general".into());
+            let target: i64 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("{cmd} needs a row id"))?;
+
+            let server = ServerSecret::from_link(&fragment)?;
+            let identity = device_identity();
+            let state = ServerState::load(&rest, server, &identity).await?;
+            let channel = channel_for(&rest, &state, &selector).await?;
+
+            let obj = match cmd.as_str() {
+                "react" => {
+                    let emoji = args.get(4).cloned().unwrap_or_else(|| "👍".into());
+                    let on = args.get(5).map(|s| s != "off").unwrap_or(true);
+                    hive_core::actions::react_payload(target, &emoji, on)
+                }
+                "edit" => {
+                    let text = args.iter().skip(4).cloned().collect::<Vec<_>>().join(" ");
+                    hive_core::actions::edit_payload(target, &text)
+                }
+                _ => hive_core::actions::delete_payload(target),
+            };
+
+            let sealed = state.seal_action(
+                &identity,
+                &channel,
+                obj,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            let row = state.post(&rest, &channel.room, &sealed).await?;
+            println!("posted {} on #{target} as row {}", cmd, row.id);
         }
 
         "say" => {

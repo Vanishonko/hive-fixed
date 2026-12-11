@@ -61,14 +61,54 @@ fn main() -> eframe::Result<()> {
 
 // ---------------------------------------------------------------- state
 
-/// One message as the UI shows it.
+/// One message as the UI shows it, after the channel's whole log has been folded.
 struct Shown {
     id: i64,
     when: String,
     uid: String,
     text: String,
+    /// False when decryption or verification failed. Shown, not hidden.
     trusted: bool,
     why: String,
+    edited: bool,
+    reply_to: Option<i64>,
+    /// Emoji and how many people used it.
+    reactions: Vec<(String, usize)>,
+    /// Emoji this device has already reacted with, for toggling.
+    mine: Vec<String>,
+}
+
+impl Shown {
+    fn from_message(message: &hive_core::actions::Message, me: &str) -> Self {
+        Self {
+            id: message.id,
+            when: message.at.format("%H:%M:%S").to_string(),
+            uid: message.uid.clone(),
+            text: message.text.clone(),
+            trusted: true,
+            why: String::new(),
+            edited: message.edited_at.is_some(),
+            reply_to: message.reply_to,
+            reactions: message
+                .reactions
+                .iter()
+                .map(|r| (r.emoji.clone(), r.by.len()))
+                .collect(),
+            mine: message
+                .reactions
+                .iter()
+                .filter(|r| r.by.iter().any(|u| u == me))
+                .map(|r| r.emoji.clone())
+                .collect(),
+        }
+    }
+}
+
+enum UiAction {
+    React(i64, String, bool),
+    Reply(i64),
+    Edit(i64),
+    Delete(i64),
 }
 
 enum Msg {
@@ -144,6 +184,10 @@ struct HiveApp {
     new_channel_input: String,
 
     draft: String,
+    /// Replying to (row id, short preview).
+    reply_to: Option<(i64, String)>,
+    /// Editing (row id, original text).
+    editing: Option<(i64, String)>,
     status: Option<String>,
     error: Option<String>,
     busy: bool,
@@ -187,6 +231,8 @@ impl HiveApp {
             rename_input: String::new(),
             new_channel_input: String::new(),
             draft: String::new(),
+            reply_to: None,
+            editing: None,
             status: None,
             error: None,
             busy: false,
@@ -490,7 +536,9 @@ impl HiveApp {
                     Some(c) => {
                         let rows = rest.recent(&c.room, 60).await?;
                         keyed = hive_core::session::channel_is_keyed(&rows);
-                        rows.into_iter().map(|row| show(&state, c, row)).collect()
+                        let mut rows = rows;
+                        rows.reverse(); // fold in row order
+                        fold(&rows, &state, c, &identity.uid())
                     }
                     None => Vec::new(),
                 };
@@ -524,18 +572,16 @@ impl HiveApp {
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let config = self.config.clone();
+        let identity = self.identity.clone();
 
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
                 let rows = rest.recent(&channel.room, 60).await?;
                 let keyed = hive_core::session::channel_is_keyed(&rows);
-                Ok::<_, hive_core::Error>((
-                    rows.into_iter()
-                        .map(|row| show(&state, &channel, row))
-                        .collect::<Vec<_>>(),
-                    keyed,
-                ))
+                let mut rows = rows;
+                rows.reverse(); // fold in row order
+                Ok::<_, hive_core::Error>((fold(&rows, &state, &channel, &identity.uid()), keyed))
             }
             .await;
 
@@ -548,17 +594,24 @@ impl HiveApp {
         });
     }
 
-    fn send(&mut self) {
+    /// Post one action row (a message, edit, delete or reaction).
+    ///
+    /// All four are the same shape on the wire, so they share one path — including
+    /// the check that this device actually holds the channel's key.
+    fn post_action(&mut self, obj: serde_json::Map<String, serde_json::Value>) {
         let (Some(state), Some(channel)) = (self.server.clone(), self.current.clone()) else {
             return;
         };
-        let keyed = self.current_keyed;
-        let text = self.draft.trim().to_string();
-        if text.is_empty() {
+
+        if self.current_keyed && state.ring.channel_current(&channel.id).is_none() {
+            self.error = Some(format!(
+                "#{} has its own key and this device does not have it, so anything from here \
+                 would be invisible. A member has to send something in it to hand the key out.",
+                channel.name
+            ));
             return;
         }
 
-        self.draft.clear();
         self.busy = true;
         self.error = None;
 
@@ -570,14 +623,11 @@ impl HiveApp {
         self.runtime.spawn(async move {
             let result = async {
                 let rest = Rest::new(config)?;
-                // Seals at the current epoch and posts through the gate when the
-                // server is protected.
-                let sealed = state.seal_message(
+                let sealed = state.seal_action(
                     &identity,
                     &channel,
-                    &text,
+                    obj,
                     chrono::Utc::now().timestamp_millis(),
-                    keyed,
                 )?;
                 state.post(&rest, &channel.room, &sealed).await?;
                 Ok::<_, hive_core::Error>(())
@@ -591,6 +641,33 @@ impl HiveApp {
             ctx.request_repaint();
         });
     }
+
+    fn react(&mut self, target: i64, emoji: &str, on: bool) {
+        self.post_action(hive_core::actions::react_payload(target, emoji, on));
+    }
+
+    fn delete_message(&mut self, target: i64) {
+        self.post_action(hive_core::actions::delete_payload(target));
+    }
+
+    fn send(&mut self) {
+        let text = self.draft.trim().to_string();
+        if text.is_empty() || self.current.is_none() {
+            return;
+        }
+
+        self.draft.clear();
+
+        // Editing replaces the message; otherwise it is a new message, optionally
+        // answering another one.
+        if let Some((target, _)) = self.editing.take() {
+            self.post_action(hive_core::actions::edit_payload(target, &text));
+        } else {
+            let reply = self.reply_to.take().map(|(id, _)| id);
+            self.post_action(hive_core::actions::message_payload(&text, reply));
+        }
+    }
+
 
     fn rename_server(&mut self) {
         let Some(state) = self.server.clone() else { return };
@@ -701,46 +778,51 @@ fn read_server_name(state: &ServerState, rows: &[Row]) -> Option<String> {
     name
 }
 
-/// Decrypt and verify one row, keeping failures visible.
-fn show(state: &ServerState, channel: &Channel, row: Row) -> Shown {
-    let when = row.created_at.format("%H:%M:%S").to_string();
+/// Fold a channel's rows into display messages.
+///
+/// Rows that fail to open or verify are kept and shown with the reason: a client
+/// that silently drops bad rows is how tampering goes unnoticed.
+fn fold(rows: &[Row], state: &ServerState, channel: &Channel, me: &str) -> Vec<Shown> {
+    use hive_core::actions::ChannelLog;
 
-    match state.open_in(Some(&channel.id), &channel.room, &row) {
-        Err(e) => Shown {
-            id: row.id,
-            uid: "????????".into(),
-            text: "(cannot read this row)".into(),
-            trusted: false,
-            why: e.to_string(),
-            when,
-        },
-        Ok(event) => {
-            let text = event.get("t").and_then(|t| t.as_str()).unwrap_or("").to_string();
-            let claimed = event
-                .get("s")
-                .and_then(|s| s.as_str())
-                .unwrap_or("????????")
-                .to_string();
+    let mut log = ChannelLog::new();
+    let mut bad = Vec::new();
 
-            match verify_event(&event, state.secret.id(), &channel.room, row.created_at) {
-                Ok(v) => Shown {
-                    id: row.id,
-                    uid: v.uid,
-                    text,
-                    trusted: true,
-                    why: String::new(),
-                    when,
-                },
-                Err(e) => Shown {
-                    id: row.id,
-                    uid: claimed,
-                    text,
-                    trusted: false,
-                    why: e.to_string(),
-                    when,
-                },
+    for row in rows {
+        let opened = state.open_in(Some(&channel.id), &channel.room, row);
+
+        let event = match opened {
+            Ok(event) => event,
+            Err(e) => {
+                bad.push(untrusted(row, e.to_string()));
+                continue;
             }
+        };
+
+        match verify_event(&event, state.secret.id(), &channel.room, row.created_at) {
+            Ok(verified) => log.apply(row.id, row.created_at, &event, &verified.uid),
+            Err(e) => bad.push(untrusted(row, e.to_string())),
         }
+    }
+
+    let mut out: Vec<Shown> = log.messages().iter().map(|m| Shown::from_message(m, me)).collect();
+    out.extend(bad);
+    out.sort_by_key(|m| m.id);
+    out
+}
+
+fn untrusted(row: &Row, why: String) -> Shown {
+    Shown {
+        id: row.id,
+        when: row.created_at.format("%H:%M:%S").to_string(),
+        uid: "????????".into(),
+        text: "(cannot read this row)".into(),
+        trusted: false,
+        why,
+        edited: false,
+        reply_to: None,
+        reactions: Vec::new(),
+        mine: Vec::new(),
     }
 }
 
@@ -1153,13 +1235,46 @@ impl HiveApp {
             .frame(egui::Frame::NONE.fill(BG))
             .show(ui, |ui| {
                 ui.add_space(8.0);
+
+                if let Some((id, preview)) = self.reply_to.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("↩ replying to #{id}  {preview}"))
+                                .small()
+                                .color(MUTED),
+                        );
+                        if ui.small_button("cancel").clicked() {
+                            self.reply_to = None;
+                        }
+                    });
+                }
+
+                if let Some((id, _)) = self.editing.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("✏ editing #{id}")).small().color(ACCENT));
+                        if ui.small_button("cancel").clicked() {
+                            self.editing = None;
+                            self.draft.clear();
+                        }
+                    });
+                }
+
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.reply_to = None;
+                    self.editing = None;
+                }
+
                 ui.horizontal(|ui| {
                     let can_send = self.current.is_some();
 
                     ui.add_enabled_ui(can_send, |ui| {
-                        let hint = match &self.current {
-                            Some(c) => format!("Message #{}", c.name),
-                            None => "Message".into(),
+                        let hint = if self.editing.is_some() {
+                            "Edit the message, Enter to save".to_string()
+                        } else {
+                            match &self.current {
+                                Some(c) => format!("Message #{}", c.name),
+                                None => "Message".into(),
+                            }
                         };
 
                         let response = ui.add_sized(
@@ -1203,12 +1318,22 @@ impl HiveApp {
                 ui.separator();
                 ui.add_space(8.0);
 
+                let mut actions: Vec<UiAction> = Vec::new();
+
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for m in &self.messages {
                             let mine = m.uid == self.identity.uid();
+
+                            if let Some(target) = m.reply_to {
+                                ui.label(
+                                    RichText::new(format!("↩ replying to #{target}"))
+                                        .small()
+                                        .color(MUTED),
+                                );
+                            }
 
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1227,6 +1352,10 @@ impl HiveApp {
                                         .monospace()
                                         .color(if mine { ACCENT } else { LINK }),
                                 );
+
+                                if m.edited {
+                                    ui.label(RichText::new("(edited)").small().color(MUTED));
+                                }
                             });
 
                             ui.horizontal_wrapped(|ui| {
@@ -1243,6 +1372,62 @@ impl HiveApp {
                                         .small()
                                         .color(DANGER),
                                 );
+                            } else {
+                                ui.horizontal(|ui| {
+                                    // Existing reactions, clickable to toggle.
+                                    for (emoji, count) in m.reactions.clone() {
+                                        let is_mine = m.mine.contains(&emoji);
+                                        let label = format!("{emoji} {count}");
+                                        let button = egui::Button::new(
+                                            RichText::new(label).small().color(if is_mine {
+                                                ON_ACCENT
+                                            } else {
+                                                MUTED
+                                            }),
+                                        )
+                                        .fill(if is_mine { ACCENT } else { BG_3 });
+
+                                        if ui.add(button).clicked() {
+                                            actions.push(UiAction::React(
+                                                m.id,
+                                                emoji.clone(),
+                                                !is_mine,
+                                            ));
+                                        }
+                                    }
+
+                                    // Quick reactions.
+                                    for (emoji, glyph) in
+                                        [("👍", "👍"), ("❤️", "❤"), ("😂", "😂")]
+                                    {
+                                        let button = egui::Button::new(
+                                            RichText::new(glyph).small().color(MUTED),
+                                        )
+                                        .fill(Color32::TRANSPARENT);
+
+                                        if ui.add(button).on_hover_text("react").clicked() {
+                                            let on = !m.mine.iter().any(|e| e == emoji);
+                                            actions.push(UiAction::React(
+                                                m.id,
+                                                emoji.to_string(),
+                                                on,
+                                            ));
+                                        }
+                                    }
+
+                                    if ui.small_button("↩").on_hover_text("reply").clicked() {
+                                        actions.push(UiAction::Reply(m.id));
+                                    }
+
+                                    if mine {
+                                        if ui.small_button("✏").on_hover_text("edit").clicked() {
+                                            actions.push(UiAction::Edit(m.id));
+                                        }
+                                        if ui.small_button("🗑").on_hover_text("delete").clicked() {
+                                            actions.push(UiAction::Delete(m.id));
+                                        }
+                                    }
+                                });
                             }
 
                             ui.add_space(8.0);
@@ -1256,6 +1441,29 @@ impl HiveApp {
                             );
                         }
                     });
+
+                // Applied after the loop: the loop borrows `self.messages`.
+                for action in actions {
+                    match action {
+                        UiAction::React(id, emoji, on) => self.react(id, &emoji, on),
+                        UiAction::Reply(id) => {
+                            let preview = self
+                                .messages
+                                .iter()
+                                .find(|m| m.id == id)
+                                .map(|m| short(&m.text, 40))
+                                .unwrap_or_default();
+                            self.reply_to = Some((id, preview));
+                        }
+                        UiAction::Edit(id) => {
+                            if let Some(m) = self.messages.iter().find(|m| m.id == id) {
+                                self.draft = m.text.clone();
+                                self.editing = Some((id, m.text.clone()));
+                            }
+                        }
+                        UiAction::Delete(id) => self.delete_message(id),
+                    }
+                }
             });
     }
 
@@ -1371,7 +1579,10 @@ fn selftest() -> Result<(), Box<dyn std::error::Error>> {
             println!("\n#{0}  ({1} rows)", channel.name, rows.len());
 
             for row in rows.iter().rev() {
-                let message = show(&state, channel, row.clone());
+                let shown = fold(std::slice::from_ref(row), &state, channel, &identity.uid());
+                let Some(message) = shown.into_iter().next() else {
+                    continue;
+                };
                 total += 1;
                 if !message.trusted {
                     bad += 1;
